@@ -2,7 +2,21 @@
 
 PulseMix is an early-stage personal playlist project. Its goal is to adapt playlists to your activity and recent Garmin or Oura readings compared with your own baseline. Planned modes include gym, drive, study and wind-down.
 
-This initial release provides account setup instructions and a configuration template. The playlist runner, live integrations and deployment are in development.
+The local demo ranks synthetic tracks for morning, gym, drive, study and wind-down. It records builds and mode-specific feedback in SQLite. Wearable baselines, live publishing, chat integrations and deployment are still in development.
+
+## Run the demo
+
+Use Python 3.8 or later. The demo needs no credentials or dependencies.
+
+```sh
+python3 playlist.py build --mode gym --hard --fixtures fixtures/tracks_tempo.json
+python3 playlist.py build --mode study --liked DemoTrack01
+python3 playlist.py feedback DemoTrack01 --mode study --verdict like
+python3 playlist.py status
+python3 -m unittest discover -s tests -v
+```
+
+The fixture video IDs are synthetic, so their links are for inspecting output. For links to your own tracks, create a JSON catalog using the fixture schema and pass its path with `--fixtures`. Keep your catalog and SQLite data under the ignored `local/` directory.
 
 ## Account setup
 

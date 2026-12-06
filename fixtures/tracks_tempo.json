@@ -1,0 +1,137 @@
+[
+  {
+    "id": "TempoTrk001",
+    "artist": "Aurora Static",
+    "title": "First Light",
+    "bpm": 108,
+    "energy": 0.62,
+    "instrumental": false,
+    "familiar": true
+  },
+  {
+    "id": "TempoTrk002",
+    "artist": "Aurora Static",
+    "title": "Slow Signal",
+    "bpm": 92,
+    "energy": 0.38,
+    "instrumental": true,
+    "familiar": true
+  },
+  {
+    "id": "TempoTrk003",
+    "artist": "Basalt Choir",
+    "title": "Hearth",
+    "bpm": 74,
+    "energy": 0.22,
+    "instrumental": true,
+    "familiar": true
+  },
+  {
+    "id": "TempoTrk004",
+    "artist": "Basalt Choir",
+    "title": "Ember Run",
+    "bpm": 148,
+    "energy": 0.88,
+    "instrumental": false,
+    "familiar": true
+  },
+  {
+    "id": "TempoTrk005",
+    "artist": "Cinder Loop",
+    "title": "Pulse Check",
+    "bpm": 126,
+    "energy": 0.78,
+    "instrumental": false,
+    "familiar": true
+  },
+  {
+    "id": "TempoTrk006",
+    "artist": "Cinder Loop",
+    "title": "Cool Down",
+    "bpm": 82,
+    "energy": 0.28,
+    "instrumental": true,
+    "familiar": true
+  },
+  {
+    "id": "TempoTrk007",
+    "artist": "Delta Ferry",
+    "title": "Night Crossing",
+    "bpm": 70,
+    "energy": 0.18,
+    "instrumental": true,
+    "familiar": false
+  },
+  {
+    "id": "TempoTrk008",
+    "artist": "Delta Ferry",
+    "title": "Current",
+    "bpm": 118,
+    "energy": 0.58,
+    "instrumental": false,
+    "familiar": true
+  },
+  {
+    "id": "TempoTrk009",
+    "artist": "Echo Field",
+    "title": "Bright Wire",
+    "bpm": 136,
+    "energy": 0.82,
+    "instrumental": false,
+    "familiar": true
+  },
+  {
+    "id": "TempoTrk010",
+    "artist": "Echo Field",
+    "title": "Paper Sky",
+    "bpm": 88,
+    "energy": 0.34,
+    "instrumental": true,
+    "familiar": true
+  },
+  {
+    "id": "TempoTrk011",
+    "artist": "Foundry Kids",
+    "title": "Sprint Song",
+    "bpm": 158,
+    "energy": 0.94,
+    "instrumental": false,
+    "familiar": true
+  },
+  {
+    "id": "TempoTrk012",
+    "artist": "Foundry Kids",
+    "title": "Side Street",
+    "bpm": 104,
+    "energy": 0.52,
+    "instrumental": false,
+    "familiar": false
+  },
+  {
+    "id": "TempoTrk013",
+    "artist": "Garden Unit",
+    "title": "Green Room",
+    "bpm": 66,
+    "energy": 0.14,
+    "instrumental": true,
+    "familiar": true
+  },
+  {
+    "id": "TempoTrk014",
+    "artist": "Garden Unit",
+    "title": "Long Table",
+    "bpm": 98,
+    "energy": 0.46,
+    "instrumental": true,
+    "familiar": true
+  },
+  {
+    "id": "TempoTrk015",
+    "artist": "Garden Unit",
+    "title": "Unlabelled Cut",
+    "bpm": null,
+    "energy": null,
+    "instrumental": false,
+    "familiar": false
+  }
+]

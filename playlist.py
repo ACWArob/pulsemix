@@ -1,0 +1,876 @@
+#!/usr/bin/env python3
+"""Fixture-only body playlist MVP: rank tracks into five daily modes.
+
+No network, credentials, or third-party packages. Fixtures are JSON; feedback
+and run history live in a local SQLite file.
+"""
+
+import argparse
+import hashlib
+import json
+import re
+import sqlite3
+import statistics
+import sys
+from contextlib import contextmanager
+from dataclasses import dataclass, replace
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Dict, Iterable, List, Optional, Sequence, Tuple
+
+ROOT = Path(__file__).resolve().parent
+DEFAULT_FIXTURES = ROOT / "fixtures" / "tracks.json"
+DEFAULT_DB = ROOT / "local" / "playlist.sqlite"
+
+TRACK_ID_RE = r"^[A-Za-z0-9_-]{11}$"
+TRACK_ID_PATTERN = re.compile(TRACK_ID_RE)
+YOUTUBE_URL = "https://www.youtube.com/watch?v="
+
+MIN_LINKS = 12
+MAX_LINKS = 20
+DEFAULT_COUNT = 16
+MIN_BASELINE_SAMPLES = 3
+STALE_DEFAULTS = {"bpm": 120.0, "energy": 0.5}
+BPM_SCALE = 60.0
+ENERGY_SCALE = 0.5
+FAMILIAR_BONUS = 0.02
+ARTIST_SEED_BONUS = 0.20
+FEATURE_SEED_WEIGHT = 0.15
+OVERALL_FEEDBACK_CAP = 0.30
+
+VERDICTS = ("like", "dislike", "skip")
+VERDICT_WEIGHTS = {"like": 0.45, "dislike": -0.55, "skip": -0.20}
+OVERALL_VERDICT_WEIGHTS = {"like": 0.12, "dislike": -0.14, "skip": -0.05}
+
+
+@dataclass(frozen=True)
+class Track:
+    id: str
+    artist: str
+    title: str
+    bpm: Optional[float] = None
+    energy: Optional[float] = None
+    instrumental: bool = False
+    familiar: bool = True
+
+
+@dataclass(frozen=True)
+class Mode:
+    name: str
+    bpm_lo: float
+    bpm_hi: float
+    energy_lo: float
+    energy_hi: float
+    instrumental_bonus: float = 0.0
+
+    def band(self) -> Dict[str, float]:
+        return {
+            "bpm_lo": self.bpm_lo,
+            "bpm_hi": self.bpm_hi,
+            "energy_lo": self.energy_lo,
+            "energy_hi": self.energy_hi,
+            "instrumental_bonus": self.instrumental_bonus,
+        }
+
+
+MODES = {
+    "morning": Mode("morning", 100, 125, 0.55, 0.75, 0.02),
+    "gym": Mode("gym", 125, 160, 0.82, 1.0, 0.0),
+    "drive": Mode("drive", 95, 130, 0.60, 0.80, 0.01),
+    "study": Mode("study", 70, 100, 0.20, 0.45, 0.06),
+    "wind-down": Mode("wind-down", 60, 90, 0.0, 0.30, 0.08),
+}
+HARD_GYM = Mode("gym", 140, 175, 0.90, 1.0, 0.0)
+
+
+@dataclass(frozen=True)
+class ResolvedFeatures:
+    bpm: float
+    energy: float
+    bpm_imputed: bool
+    energy_imputed: bool
+
+
+@dataclass(frozen=True)
+class Baseline:
+    bpm: float
+    energy: float
+    bpm_source: str
+    energy_source: str
+    imputed: int
+
+    def as_dict(self) -> Dict[str, object]:
+        return {
+            "bpm": self.bpm,
+            "energy": self.energy,
+            "bpm_source": self.bpm_source,
+            "energy_source": self.energy_source,
+            "imputed": self.imputed,
+        }
+
+
+@dataclass(frozen=True)
+class FeedbackRow:
+    track_id: str
+    mode: str
+    verdict: str
+
+
+@dataclass(frozen=True)
+class ScoredTrack:
+    track: Track
+    score: float
+    bpm: float
+    energy: float
+    bpm_imputed: bool
+    energy_imputed: bool
+    url: str
+
+
+@dataclass(frozen=True)
+class BuildResult:
+    mode: str
+    hard: bool
+    requested: int
+    delivered: int
+    baseline: Baseline
+    tracks: Tuple[ScoredTrack, ...]
+    run_id: Optional[int] = None
+    liked_ids: Tuple[str, ...] = ()
+    feedback_contextual: int = 0
+    feedback_overall: int = 0
+
+
+def median(values: Iterable[float]) -> float:
+    return float(statistics.median(list(values)))
+
+
+def track_url(track_id: str) -> str:
+    return YOUTUBE_URL + track_id
+
+
+def mode_band(mode: str, hard: bool = False) -> Mode:
+    if mode not in MODES:
+        raise ValueError("unknown mode %r (choose %s)" % (mode, ", ".join(MODES)))
+    if hard:
+        if mode != "gym":
+            raise ValueError("--hard is only supported with --mode gym")
+        return HARD_GYM
+    return MODES[mode]
+
+
+def _number(value: object, field: str, where: str) -> Optional[float]:
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError("%s: %s must be a number or null" % (where, field))
+    return float(value)
+
+
+def _required_text(entry: Dict[str, object], field: str, where: str) -> str:
+    value = entry.get(field)
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError("%s: %s must be a non-empty string" % (where, field))
+    return value.strip()
+
+
+def load_tracks(path: Path) -> List[Track]:
+    path = Path(path)
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as exc:
+        raise ValueError("invalid fixtures JSON in %s: %s" % (path, exc)) from exc
+    if not isinstance(payload, list):
+        raise ValueError("fixtures must be a JSON array in %s" % path)
+
+    tracks: List[Track] = []
+    seen = set()
+    for index, entry in enumerate(payload):
+        where = "%s[%d]" % (path.name, index)
+        if not isinstance(entry, dict):
+            raise ValueError("%s: track must be an object" % where)
+        track_id = entry.get("id")
+        if not isinstance(track_id, str) or not TRACK_ID_PATTERN.fullmatch(track_id):
+            raise ValueError("%s: invalid track id %r (expected 11 URL-safe chars)" % (where, track_id))
+        if track_id in seen:
+            raise ValueError("%s: duplicate track id %s" % (where, track_id))
+        seen.add(track_id)
+
+        artist = _required_text(entry, "artist", where)
+        title = _required_text(entry, "title", where)
+        bpm = _number(entry.get("bpm"), "bpm", where)
+        energy = _number(entry.get("energy"), "energy", where)
+        if bpm is not None and not 20 < bpm < 400:
+            raise ValueError("%s: bpm %.1f is outside 20-400" % (where, bpm))
+        if energy is not None and not 0.0 <= energy <= 1.0:
+            raise ValueError("%s: energy %.2f is outside 0-1" % (where, energy))
+
+        instrumental = entry.get("instrumental", False)
+        familiar = entry.get("familiar", True)
+        if not isinstance(instrumental, bool) or not isinstance(familiar, bool):
+            raise ValueError("%s: instrumental and familiar must be booleans" % where)
+
+        tracks.append(
+            Track(
+                id=track_id,
+                artist=artist,
+                title=title,
+                bpm=bpm,
+                energy=energy,
+                instrumental=instrumental,
+                familiar=familiar,
+            )
+        )
+    return tracks
+
+
+def _baseline_for(values: Sequence[Optional[float]], stale: float) -> Tuple[float, str]:
+    known = [value for value in values if value is not None]
+    if len(known) >= MIN_BASELINE_SAMPLES:
+        return median(known), "same-source median"
+    return stale, "stale default"
+
+
+def resolve_features(tracks: Sequence[Track]) -> Tuple[Baseline, Dict[str, ResolvedFeatures]]:
+    bpm_base, bpm_source = _baseline_for([track.bpm for track in tracks], STALE_DEFAULTS["bpm"])
+    energy_base, energy_source = _baseline_for(
+        [track.energy for track in tracks], STALE_DEFAULTS["energy"]
+    )
+
+    resolved: Dict[str, ResolvedFeatures] = {}
+    imputed = 0
+    for track in tracks:
+        bpm_missing = track.bpm is None
+        energy_missing = track.energy is None
+        if bpm_missing or energy_missing:
+            imputed += 1
+        resolved[track.id] = ResolvedFeatures(
+            bpm=bpm_base if bpm_missing else float(track.bpm),
+            energy=energy_base if energy_missing else float(track.energy),
+            bpm_imputed=bpm_missing,
+            energy_imputed=energy_missing,
+        )
+
+    baseline = Baseline(
+        bpm=bpm_base,
+        energy=energy_base,
+        bpm_source=bpm_source,
+        energy_source=energy_source,
+        imputed=imputed,
+    )
+    return baseline, resolved
+
+
+def _feature_closeness(candidate: Track, seed: Track) -> float:
+    terms = []
+    if candidate.bpm is not None and seed.bpm is not None:
+        terms.append(max(-1.0, 1.0 - abs(candidate.bpm - seed.bpm) / 40.0))
+    if candidate.energy is not None and seed.energy is not None:
+        terms.append(max(-1.0, 1.0 - abs(candidate.energy - seed.energy) / 0.35))
+    if not terms:
+        return 0.0
+    return sum(terms) / len(terms)
+
+
+def seed_affinity(candidate: Track, seeds: Sequence[Track]) -> float:
+    """Artist match plus feature closeness. A missing feature pair adds 0 (neutral)."""
+    score = 0.0
+    for seed in seeds:
+        if candidate.artist.casefold() == seed.artist.casefold():
+            score += ARTIST_SEED_BONUS
+        score += FEATURE_SEED_WEIGHT * _feature_closeness(candidate, seed)
+    return score
+
+
+def feedback_boosts(rows: Sequence[FeedbackRow], mode: str) -> Dict[str, float]:
+    contextual: Dict[str, float] = {}
+    overall: Dict[str, float] = {}
+    for row in rows:
+        if row.verdict not in VERDICT_WEIGHTS:
+            continue
+        if row.mode == mode:
+            contextual[row.track_id] = contextual.get(row.track_id, 0.0) + VERDICT_WEIGHTS[row.verdict]
+        else:
+            overall[row.track_id] = (
+                overall.get(row.track_id, 0.0) + OVERALL_VERDICT_WEIGHTS[row.verdict]
+            )
+
+    boosts: Dict[str, float] = {}
+    for track_id in set(contextual) | set(overall):
+        capped = max(-OVERALL_FEEDBACK_CAP, min(OVERALL_FEEDBACK_CAP, overall.get(track_id, 0.0)))
+        boosts[track_id] = contextual.get(track_id, 0.0) + capped
+    return boosts
+
+
+def _band_distance(value: float, low: float, high: float, scale: float) -> float:
+    if value < low:
+        return (low - value) / scale
+    if value > high:
+        return (value - high) / scale
+    return 0.0
+
+
+def score_track(
+    track: Track,
+    band: Mode,
+    resolved: ResolvedFeatures,
+    seeds: Sequence[Track],
+    boost: float,
+) -> float:
+    score = -(
+        _band_distance(resolved.bpm, band.bpm_lo, band.bpm_hi, BPM_SCALE)
+        + _band_distance(resolved.energy, band.energy_lo, band.energy_hi, ENERGY_SCALE)
+    )
+    if track.instrumental:
+        score += band.instrumental_bonus
+    if track.familiar:
+        score += FAMILIAR_BONUS
+    return score + seed_affinity(track, seeds) + boost
+
+
+def _tie_breaker(mode: str, hard: bool, track_id: str) -> str:
+    key = "%s|%s|%s" % (mode, "hard" if hard else "normal", track_id)
+    return hashlib.sha1(key.encode("utf-8")).hexdigest()
+
+
+def rank_tracks(
+    tracks: Sequence[Track],
+    mode: str,
+    hard: bool = False,
+    liked_ids: Sequence[str] = (),
+    feedback: Sequence[FeedbackRow] = (),
+    count: int = DEFAULT_COUNT,
+) -> BuildResult:
+    if count < MIN_LINKS or count > MAX_LINKS:
+        raise ValueError("count must be between %d and %d" % (MIN_LINKS, MAX_LINKS))
+    band = mode_band(mode, hard)
+    baseline, resolved = resolve_features(tracks)
+
+    by_id = {track.id: track for track in tracks}
+    seeds: List[Track] = []
+    seen_seeds = set()
+    for liked_id in liked_ids:
+        if liked_id not in by_id:
+            raise ValueError("unknown liked track id: %s" % liked_id)
+        if liked_id not in seen_seeds:
+            seen_seeds.add(liked_id)
+            seeds.append(by_id[liked_id])
+
+    boosts = feedback_boosts(feedback, mode)
+    scored = []
+    for track in tracks:
+        features = resolved[track.id]
+        scored.append(
+            ScoredTrack(
+                track=track,
+                score=score_track(track, band, features, seeds, boosts.get(track.id, 0.0)),
+                bpm=features.bpm,
+                energy=features.energy,
+                bpm_imputed=features.bpm_imputed,
+                energy_imputed=features.energy_imputed,
+                url=track_url(track.id),
+            )
+        )
+    scored.sort(key=lambda item: (-item.score, _tie_breaker(mode, hard, item.track.id)))
+
+    delivered = scored[: min(count, len(scored))]
+    contextual = sum(1 for row in feedback if row.mode == mode and row.track_id in by_id)
+    overall = sum(1 for row in feedback if row.mode != mode and row.track_id in by_id)
+    return BuildResult(
+        mode=mode,
+        hard=hard,
+        requested=count,
+        delivered=len(delivered),
+        baseline=baseline,
+        tracks=tuple(delivered),
+        liked_ids=tuple(track.id for track in seeds),
+        feedback_contextual=contextual,
+        feedback_overall=overall,
+    )
+
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS runs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    mode TEXT NOT NULL,
+    hard INTEGER NOT NULL DEFAULT 0,
+    requested INTEGER NOT NULL,
+    delivered INTEGER NOT NULL,
+    baseline_bpm REAL NOT NULL,
+    baseline_energy REAL NOT NULL,
+    baseline_bpm_source TEXT NOT NULL,
+    baseline_energy_source TEXT NOT NULL,
+    imputed INTEGER NOT NULL,
+    seed_ids TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS run_tracks (
+    run_id INTEGER NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+    position INTEGER NOT NULL,
+    track_id TEXT NOT NULL,
+    score REAL NOT NULL,
+    bpm REAL NOT NULL,
+    energy REAL NOT NULL,
+    imputed INTEGER NOT NULL,
+    PRIMARY KEY (run_id, position)
+);
+CREATE TABLE IF NOT EXISTS feedback (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    track_id TEXT NOT NULL,
+    mode TEXT NOT NULL,
+    verdict TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    UNIQUE (track_id, mode)
+);
+CREATE INDEX IF NOT EXISTS feedback_track_idx ON feedback(track_id);
+"""
+
+
+def _now() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def _open_db(db_path: Path) -> sqlite3.Connection:
+    path = Path(db_path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(str(path), timeout=5.0)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA busy_timeout = 5000")
+    conn.execute("PRAGMA foreign_keys = ON")
+    return conn
+
+
+@contextmanager
+def _database(db_path: Path):
+    conn = _open_db(db_path)
+    try:
+        yield conn
+        conn.commit()
+    except BaseException:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+
+def init_db(db_path: Path) -> None:
+    with _database(db_path) as conn:
+        conn.executescript(SCHEMA)
+
+
+def _insert_run(conn: sqlite3.Connection, result: BuildResult) -> int:
+    cursor = conn.execute(
+        """
+        INSERT INTO runs (
+            mode, hard, requested, delivered, baseline_bpm, baseline_energy,
+            baseline_bpm_source, baseline_energy_source, imputed, seed_ids, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        (
+            result.mode,
+            int(result.hard),
+            result.requested,
+            result.delivered,
+            result.baseline.bpm,
+            result.baseline.energy,
+            result.baseline.bpm_source,
+            result.baseline.energy_source,
+            result.baseline.imputed,
+            json.dumps(list(result.liked_ids)),
+            _now(),
+        ),
+    )
+    run_id = int(cursor.lastrowid)
+    conn.executemany(
+        """
+        INSERT INTO run_tracks (run_id, position, track_id, score, bpm, energy, imputed)
+        VALUES (?, ?, ?, ?, ?, ?, ?)
+        """,
+        [
+            (
+                run_id,
+                position,
+                item.track.id,
+                item.score,
+                item.bpm,
+                item.energy,
+                int(item.bpm_imputed or item.energy_imputed),
+            )
+            for position, item in enumerate(result.tracks, start=1)
+        ],
+    )
+    return run_id
+
+
+def record_run(db_path: Path, result: BuildResult) -> int:
+    init_db(db_path)
+    with _database(db_path) as conn:
+        return _insert_run(conn, result)
+
+
+def build_playlist(
+    tracks: Sequence[Track],
+    mode: str,
+    hard: bool = False,
+    liked_ids: Sequence[str] = (),
+    count: int = DEFAULT_COUNT,
+    db_path: Optional[Path] = None,
+    feedback: Optional[Sequence[FeedbackRow]] = None,
+) -> BuildResult:
+    if len(tracks) < MIN_LINKS:
+        raise ValueError(
+            "playlist needs at least %d tracks; fixture has %d" % (MIN_LINKS, len(tracks))
+        )
+    if feedback is None:
+        feedback = load_feedback(db_path) if db_path is not None else []
+    result = rank_tracks(
+        tracks,
+        mode,
+        hard=hard,
+        liked_ids=liked_ids,
+        feedback=feedback,
+        count=count,
+    )
+    if db_path is None:
+        return result
+    return replace(result, run_id=record_run(db_path, result))
+
+
+def record_feedback(db_path: Path, track_id: str, mode: str, verdict: str) -> str:
+    if not TRACK_ID_PATTERN.fullmatch(track_id):
+        raise ValueError("invalid track id %r" % track_id)
+    if mode not in MODES:
+        raise ValueError("unknown mode %r (choose %s)" % (mode, ", ".join(MODES)))
+    if verdict not in VERDICTS:
+        raise ValueError("verdict must be one of: %s" % ", ".join(VERDICTS))
+
+    init_db(db_path)
+    with _database(db_path) as conn:
+        row = conn.execute(
+            "SELECT verdict FROM feedback WHERE track_id = ? AND mode = ?",
+            (track_id, mode),
+        ).fetchone()
+        if row is not None and row["verdict"] == verdict:
+            return "unchanged"
+        if row is None:
+            conn.execute(
+                "INSERT INTO feedback (track_id, mode, verdict, updated_at) VALUES (?, ?, ?, ?)",
+                (track_id, mode, verdict, _now()),
+            )
+            return "inserted"
+        conn.execute(
+            "UPDATE feedback SET verdict = ?, updated_at = ? WHERE track_id = ? AND mode = ?",
+            (verdict, _now(), track_id, mode),
+        )
+        return "updated"
+
+
+def _feedback_rows(conn: sqlite3.Connection) -> List[FeedbackRow]:
+    rows = conn.execute(
+        "SELECT track_id, mode, verdict FROM feedback ORDER BY mode, track_id"
+    ).fetchall()
+    return [FeedbackRow(row["track_id"], row["mode"], row["verdict"]) for row in rows]
+
+
+def load_feedback(db_path: Path) -> List[FeedbackRow]:
+    path = Path(db_path)
+    if not path.exists():
+        return []
+    try:
+        with _database(path) as conn:
+            return _feedback_rows(conn)
+    except sqlite3.OperationalError:
+        return []
+
+
+def feedback_summary(rows: Sequence[FeedbackRow]) -> Dict[str, object]:
+    by_mode = {mode: {verdict: 0 for verdict in VERDICTS} for mode in MODES}
+    overall = {verdict: 0 for verdict in VERDICTS}
+    tracks = set()
+    for row in rows:
+        if row.mode not in by_mode or row.verdict not in VERDICTS:
+            continue
+        by_mode[row.mode][row.verdict] += 1
+        overall[row.verdict] += 1
+        tracks.add(row.track_id)
+    return {"by_mode": by_mode, "overall": overall, "tracks": len(tracks)}
+
+
+def _run_stats(conn: sqlite3.Connection) -> Dict[str, object]:
+    rows = conn.execute(
+        """
+        SELECT id, mode, hard, requested, delivered, created_at
+        FROM runs ORDER BY id
+        """
+    ).fetchall()
+    by_mode = {mode: 0 for mode in MODES}
+    for row in rows:
+        by_mode[row["mode"]] = by_mode.get(row["mode"], 0) + 1
+    last = None
+    if rows:
+        final = rows[-1]
+        last = {
+            "id": final["id"],
+            "mode": final["mode"],
+            "hard": bool(final["hard"]),
+            "requested": final["requested"],
+            "delivered": final["delivered"],
+            "created_at": final["created_at"],
+        }
+    return {"total": len(rows), "by_mode": by_mode, "last": last}
+
+
+def status_report(db_path: Path, fixtures_path: Path = DEFAULT_FIXTURES) -> Dict[str, object]:
+    tracks = load_tracks(fixtures_path)
+    baseline, _ = resolve_features(tracks)
+    db_path = Path(db_path)
+    exists = db_path.exists()
+
+    runs = {"total": 0, "by_mode": {mode: 0 for mode in MODES}, "last": None}
+    rows: List[FeedbackRow] = []
+    if exists:
+        try:
+            with _database(db_path) as conn:
+                runs = _run_stats(conn)
+                rows = _feedback_rows(conn)
+        except sqlite3.OperationalError:
+            pass
+
+    summary = feedback_summary(rows)
+    return {
+        "db": str(db_path),
+        "db_exists": exists,
+        "fixture": {
+            "path": str(Path(fixtures_path)),
+            "tracks": len(tracks),
+            "known_bpm": sum(1 for track in tracks if track.bpm is not None),
+            "known_energy": sum(1 for track in tracks if track.energy is not None),
+            "baseline": baseline.as_dict(),
+        },
+        "runs": runs,
+        "feedback": {
+            "total": len(rows),
+            "tracks": summary["tracks"],
+            "by_mode": summary["by_mode"],
+            "overall": summary["overall"],
+        },
+        "bands": {mode: band.band() for mode, band in MODES.items()},
+    }
+
+
+def _baseline_line(baseline: Baseline) -> str:
+    return (
+        "baseline: %s bpm %.1f, %s energy %.2f, %d track(s) imputed"
+        % (
+            baseline.bpm_source,
+            baseline.bpm,
+            baseline.energy_source,
+            baseline.energy,
+            baseline.imputed,
+        )
+    )
+
+
+def _print_build(result: BuildResult, db_path: Optional[Path], as_json: bool) -> None:
+    if as_json:
+        payload = {
+            "run_id": result.run_id,
+            "mode": result.mode,
+            "hard": result.hard,
+            "requested": result.requested,
+            "delivered": result.delivered,
+            "baseline": result.baseline.as_dict(),
+            "liked_ids": list(result.liked_ids),
+            "feedback": {
+                "contextual": result.feedback_contextual,
+                "overall": result.feedback_overall,
+            },
+            "tracks": [
+                {
+                    "position": position,
+                    "id": item.track.id,
+                    "artist": item.track.artist,
+                    "title": item.track.title,
+                    "url": item.url,
+                    "bpm": round(item.bpm, 1),
+                    "energy": round(item.energy, 2),
+                    "imputed": item.bpm_imputed or item.energy_imputed,
+                    "score": round(item.score, 4),
+                }
+                for position, item in enumerate(result.tracks, start=1)
+            ],
+        }
+        print(json.dumps(payload, indent=2, sort_keys=True))
+        return
+
+    label = result.mode + (" (hard)" if result.hard else "")
+    print(
+        "%s - %d track(s) (requested %d)"
+        % (label, result.delivered, result.requested)
+    )
+    print(_baseline_line(result.baseline))
+    if result.feedback_contextual or result.feedback_overall:
+        print(
+            "feedback applied: %d contextual row(s), %d overall row(s)"
+            % (result.feedback_contextual, result.feedback_overall)
+        )
+    for position, item in enumerate(result.tracks, start=1):
+        flag = " (imputed)" if item.bpm_imputed or item.energy_imputed else ""
+        print(
+            "%2d. %s - %s / %.1f bpm, %.2f energy%s"
+            % (
+                position,
+                item.track.title,
+                item.track.artist,
+                item.bpm,
+                item.energy,
+                flag,
+            )
+        )
+        print("    %s" % item.url)
+    if result.run_id is None:
+        print("dry run: no database write")
+    else:
+        print("run %d saved to %s" % (result.run_id, db_path))
+
+
+def _print_status(report: Dict[str, object], as_json: bool) -> None:
+    if as_json:
+        print(json.dumps(report, indent=2, sort_keys=True))
+        return
+
+    fixture = report["fixture"]
+    baseline = fixture["baseline"]
+    runs = report["runs"]
+    feedback = report["feedback"]
+    print("database: %s (%s)" % (report["db"], "present" if report["db_exists"] else "not created"))
+    print(
+        "fixture: %s - %d track(s), known bpm %d, known energy %d"
+        % (fixture["path"], fixture["tracks"], fixture["known_bpm"], fixture["known_energy"])
+    )
+    print(
+        "baseline: bpm %.1f (%s), energy %.2f (%s), %d imputed"
+        % (
+            baseline["bpm"],
+            baseline["bpm_source"],
+            baseline["energy"],
+            baseline["energy_source"],
+            baseline["imputed"],
+        )
+    )
+    mode_counts = ", ".join("%s %d" % (mode, count) for mode, count in runs["by_mode"].items())
+    print("runs: %d (%s)" % (runs["total"], mode_counts or "none"))
+    if runs["last"] is not None:
+        last = runs["last"]
+        print(
+            "last: #%d %s%s, delivered %d at %s"
+            % (
+                last["id"],
+                last["mode"],
+                " hard" if last["hard"] else "",
+                last["delivered"],
+                last["created_at"],
+            )
+        )
+    else:
+        print("last: none")
+    overall = feedback["overall"]
+    print(
+        "feedback: %d row(s) across %d track(s); overall like %d, dislike %d, skip %d"
+        % (
+            feedback["total"],
+            feedback["tracks"],
+            overall["like"],
+            overall["dislike"],
+            overall["skip"],
+        )
+    )
+    for mode, counts in feedback["by_mode"].items():
+        if any(counts.values()):
+            print(
+                "  %s: like %d, dislike %d, skip %d"
+                % (mode, counts["like"], counts["dislike"], counts["skip"])
+            )
+    for mode, band in report["bands"].items():
+        print(
+            "  %-9s %.0f-%.0f bpm, energy %.2f-%.2f"
+            % (mode, band["bpm_lo"], band["bpm_hi"], band["energy_lo"], band["energy_hi"])
+        )
+
+
+def _parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description="Fixture-only body playlist MVP (no network, no accounts)."
+    )
+    subparsers = parser.add_subparsers(dest="command", required=True)
+
+    build = subparsers.add_parser("build", help="rank tracks into a direct-link playlist and save the run")
+    build.add_argument("--mode", required=True, choices=tuple(MODES))
+    build.add_argument("--hard", action="store_true", help="gym only: raise the target band")
+    build.add_argument("--liked", action="append", default=[], metavar="TRACK_ID",
+                       help="liked seed track (repeatable)")
+    build.add_argument("--count", type=int, default=DEFAULT_COUNT,
+                       help="links to include (%d-%d, default %d)" % (MIN_LINKS, MAX_LINKS, DEFAULT_COUNT))
+    build.add_argument("--fixtures", default=str(DEFAULT_FIXTURES))
+    build.add_argument("--db", default=str(DEFAULT_DB))
+    build.add_argument("--json", action="store_true")
+
+    feedback = subparsers.add_parser("feedback", help="save one contextual verdict (deduplicated)")
+    feedback.add_argument("track_id")
+    feedback.add_argument("--mode", required=True, choices=tuple(MODES))
+    feedback.add_argument("--verdict", required=True, choices=VERDICTS)
+    feedback.add_argument("--db", default=str(DEFAULT_DB))
+    feedback.add_argument("--json", action="store_true")
+
+    status = subparsers.add_parser("status", help="print fixture, baseline, run, and feedback state")
+    status.add_argument("--fixtures", default=str(DEFAULT_FIXTURES))
+    status.add_argument("--db", default=str(DEFAULT_DB))
+    status.add_argument("--json", action="store_true")
+    return parser
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    args = _parser().parse_args(argv)
+    try:
+        if args.command == "build":
+            tracks = load_tracks(Path(args.fixtures))
+            db_path = Path(args.db) if args.db else None
+            result = build_playlist(
+                tracks,
+                args.mode,
+                hard=args.hard,
+                liked_ids=args.liked,
+                count=args.count,
+                db_path=db_path,
+            )
+            _print_build(result, db_path, args.json)
+            return 0
+
+        if args.command == "feedback":
+            outcome = record_feedback(Path(args.db), args.track_id, args.mode, args.verdict)
+            if args.json:
+                print(
+                    json.dumps(
+                        {
+                            "track_id": args.track_id,
+                            "mode": args.mode,
+                            "verdict": args.verdict,
+                            "outcome": outcome,
+                        },
+                        sort_keys=True,
+                    )
+                )
+            else:
+                print("%s / %s / %s (%s)" % (args.track_id, args.mode, args.verdict, outcome))
+            return 0
+
+        report = status_report(Path(args.db), Path(args.fixtures))
+        _print_status(report, args.json)
+        return 0
+    except (ValueError, OSError) as exc:
+        print("error: %s" % exc, file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())
