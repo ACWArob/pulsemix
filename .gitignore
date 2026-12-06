@@ -1,0 +1,10 @@
+.env
+.env.*
+!.env.example
+*.sqlite*
+*.db*
+__pycache__/
+.venv/
+*client_secret*.json
+*token*.json
+local/
