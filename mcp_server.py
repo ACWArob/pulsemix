@@ -16,7 +16,8 @@ PLAYLIST_TOOL = {
     "description": (
         "Build and publish a PulseMix playlist for Adam ('gym', 'hard gym', 'drive', 'study', "
         "'wind down', 'morning'), record 👍/👎 or 'skip track N' feedback on the last mix, "
-        "import/refresh liked YouTube music ('import-likes'), or check connector setup ('doctor'/'status'). "
+        "import/refresh Adam's YouTube taste catalog from his playlists, likes, and optional YTMusic history "
+        "('import'/'import-likes'), or check connector setup ('doctor'/'status'). "
         "Never passes raw wearable readings or tokens."
     ),
     "inputSchema": {
@@ -65,7 +66,7 @@ PLAYLIST_TOOL = {
             },
             "action": {
                 "type": "string",
-                "enum": ["run", "feedback", "doctor", "status", "import-likes"],
+                "enum": ["run", "feedback", "doctor", "status", "import", "import-likes"],
                 "description": "Optional explicit action; inferred automatically from mode or verdict when omitted.",
             },
         },
@@ -123,7 +124,7 @@ def call_playlist_tool(
         report = pl.status_report(db_path, catalog_path)
         return {"content": [{"type": "text", "text": json.dumps(report, indent=2, sort_keys=True)}], "isError": False}
 
-    if action == "import-likes":
+    if action in ("import-likes", "import"):
         raw_playlists = arguments.get("playlists") or []
         playlist_args = [str(item) for item in raw_playlists] if isinstance(raw_playlists, list) else []
         report = catalog.import_likes(
@@ -133,12 +134,17 @@ def call_playlist_tool(
             transport=transport,
         )
         summary = (
-            "Catalog refreshed: %s (%d tracks; %d liked music, %d from playlists; %d BPM, %d energy)"
+            "Catalog refreshed: %s (%d tracks from %d playlists/%d items, %d liked, %d history [%s]; "
+            "%d repeated; %d BPM, %d energy)"
             % (
                 report["catalog"],
                 int(report["tracks"]),
-                int(report["liked_tracks"]),
+                int(report.get("playlists_scanned") or 0),
                 int(report["playlist_tracks"]),
+                int(report["liked_tracks"]),
+                int(report.get("history_tracks") or 0),
+                report.get("history_status") or "skipped",
+                int(report.get("multi_source_tracks") or 0),
                 int(report["known_bpm"]),
                 int(report["known_energy"]),
             )

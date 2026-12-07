@@ -1,9 +1,17 @@
-"""Import liked music and playlists from YouTube Data API v3 and enrich BPM/energy.
+"""Build and refresh the PulseMix taste catalog from YouTube & YouTube Music.
 
-Reads the authenticated user's liked music videos (categoryId 10) plus optional
-YouTube playlists within the daily quota guard, parses artist/title from YouTube
-and YouTube Music metadata, enriches BPM/energy via cached ReccoBeats and Deezer
-lookups, and atomically writes catalog.json (mode 0600).
+Combines every signal of listening taste:
+1. All owned and saved playlists (`playlists.list` `mine=true`, `channelSections`,
+   optional `ytmusicapi` library playlists, and explicit `--playlist <id>`), every item,
+   excluding PulseMix's own generated output playlists.
+2. Liked music videos (`videos.list` `myRating=like` / `'LL'`, Music category 10) as one
+   source among others.
+3. YouTube Music listening history (`ytmusicapi` `get_history()`, read-only, optional)
+   when reachable.
+
+Tracks are weighted by how often they appear across playlists, likes, and history,
+enriched with cached BPM/energy from ReccoBeats and Deezer, and written atomically to
+`~/.local/share/pulsemix/catalog.json` (mode 0600).
 """
 
 from datetime import datetime, timezone
@@ -11,9 +19,10 @@ import json
 import os
 from pathlib import Path
 import re
+import sys
 import time
 import urllib.parse
-from typing import Dict, List, Mapping, Optional, Sequence, Tuple
+from typing import Dict, List, Mapping, Optional, Sequence, Set, Tuple
 
 from connectors import ConnectorError, Transport, urllib_transport
 import playlist as pl
@@ -27,6 +36,7 @@ DEFAULT_MAX_PAGES = 100
 
 _HEADERS = {"Accept": "application/json", "User-Agent": "PulseMix/1.0"}
 _PLAYLIST_ID_PATTERN = re.compile(r"^[A-Za-z0-9_-]{2,128}$")
+_SKIP_YTMUSIC_PLAYLIST_IDS = {"LM", "SE", "RDPN"}
 
 _NOISE_TAG_INNER = (
     r"(?:"
@@ -100,6 +110,12 @@ def extract_playlist_id(raw: str) -> str:
     if not text or not _PLAYLIST_ID_PATTERN.fullmatch(text):
         raise ValueError("invalid YouTube playlist id %r" % raw)
     return text
+
+
+def _is_pulsemix_playlist(pid: str, title: str, managed_ids: Set[str]) -> bool:
+    if pid in managed_ids:
+        return True
+    return _clean_spaces(title or "").casefold().startswith("pulsemix - ")
 
 
 def clean_channel_name(raw_channel: str) -> str:
@@ -361,7 +377,7 @@ def lookup_deezer(
         return None, True
     if isinstance(payload.get("error"), dict):
         code = payload["error"].get("code")
-        return None, (code != 4)  # Deezer error code 4 is quota/rate limit
+        return None, (code != 4)
 
     rows = payload.get("data")
     if not isinstance(rows, list):
@@ -456,6 +472,7 @@ def enrich_tracks(
                     energy=energy,
                     instrumental=instrumental,
                     familiar=familiar,
+                    weight=track.weight,
                 )
             )
             continue
@@ -473,6 +490,7 @@ def enrich_tracks(
                     energy=energy,
                     instrumental=instrumental,
                     familiar=familiar,
+                    weight=track.weight,
                 )
             )
             continue
@@ -487,6 +505,7 @@ def enrich_tracks(
                     energy=energy,
                     instrumental=instrumental,
                     familiar=familiar,
+                    weight=track.weight,
                 )
             )
             continue
@@ -535,6 +554,7 @@ def enrich_tracks(
                 energy=new_energy,
                 instrumental=new_inst,
                 familiar=familiar,
+                weight=track.weight,
             )
         )
 
@@ -559,6 +579,188 @@ def _guarded_youtube_get(
     return publisher.youtube_api(transport, token, "GET", path, params)
 
 
+def fetch_user_playlist_ids(
+    token: str,
+    *,
+    excluded_ids: Set[str],
+    spend: publisher.QuotaSpend,
+    remaining: publisher.QuotaRemaining,
+    transport: Transport = urllib_transport,
+    max_pages: int = DEFAULT_MAX_PAGES,
+) -> List[str]:
+    """Discover all user-owned and channel-saved playlists via YouTube Data API v3."""
+    discovered: List[str] = []
+    seen = set()
+    blocked = set(excluded_ids)
+    seen_pages = set()
+    page: Optional[str] = None
+    pages = 0
+
+    try:
+        while pages < max_pages:
+            params = {"part": "snippet", "mine": "true", "maxResults": "50"}
+            if page:
+                params["pageToken"] = page
+            payload = _guarded_youtube_get(
+                transport, token, "playlists", params, spend=spend, remaining=remaining
+            )
+            pages += 1
+            for item in payload.get("items") or []:
+                if not isinstance(item, dict):
+                    continue
+                pid = item.get("id")
+                snippet = item.get("snippet") if isinstance(item.get("snippet"), dict) else {}
+                title = str(snippet.get("title") or "")
+                if not isinstance(pid, str) or not _PLAYLIST_ID_PATTERN.fullmatch(pid):
+                    continue
+                if _is_pulsemix_playlist(pid, title, blocked):
+                    blocked.add(pid)
+                    continue
+                if pid in seen:
+                    continue
+                seen.add(pid)
+                discovered.append(pid)
+            next_page = payload.get("nextPageToken")
+            if not isinstance(next_page, str) or not next_page or next_page in seen_pages:
+                break
+            seen_pages.add(next_page)
+            page = next_page
+    except publisher.PublishError as exc:
+        if "HTTP 404" not in str(exc):
+            raise
+
+    # Channel sections also expose saved/featured playlists added to the user's channel layout.
+    try:
+        sec_payload = _guarded_youtube_get(
+            transport,
+            token,
+            "channelSections",
+            {"part": "snippet,contentDetails", "mine": "true"},
+            spend=spend,
+            remaining=remaining,
+        )
+        for item in sec_payload.get("items") or []:
+            if not isinstance(item, dict):
+                continue
+            details = item.get("contentDetails") if isinstance(item.get("contentDetails"), dict) else {}
+            for pid in details.get("playlists") or []:
+                if (
+                    isinstance(pid, str)
+                    and _PLAYLIST_ID_PATTERN.fullmatch(pid)
+                    and pid not in blocked
+                    and pid not in seen
+                ):
+                    seen.add(pid)
+                    discovered.append(pid)
+    except publisher.PublishError as exc:
+        if not any(code in str(exc) for code in ("HTTP 400", "HTTP 403", "HTTP 404")):
+            raise
+
+    return discovered
+
+
+def fetch_multi_playlist_tracks(
+    token: str,
+    playlist_ids: Sequence[str],
+    *,
+    explicit_ids: Set[str],
+    spend: publisher.QuotaSpend,
+    remaining: publisher.QuotaRemaining,
+    transport: Transport = urllib_transport,
+    max_pages: int = DEFAULT_MAX_PAGES,
+) -> Tuple[List[Tuple[str, str, str, bool]], int]:
+    """Fetch every item across playlists, batching video metadata lookups 50 IDs at a time."""
+    raw_occurrences: List[Tuple[str, Dict[str, object], bool]] = []
+    unique_ids: List[str] = []
+    seen_unique = set()
+    scanned = 0
+
+    for pid in playlist_ids:
+        seen_in_playlist = set()
+        seen_pages = set()
+        page: Optional[str] = None
+        pages = 0
+        music_only = pid == "LL"
+        try:
+            while pages < max_pages:
+                params = {"part": "snippet", "playlistId": pid, "maxResults": "50"}
+                if page:
+                    params["pageToken"] = page
+                payload = _guarded_youtube_get(
+                    transport, token, "playlistItems", params, spend=spend, remaining=remaining
+                )
+                if pages == 0:
+                    scanned += 1
+                pages += 1
+                for item in payload.get("items") or []:
+                    if not isinstance(item, dict):
+                        continue
+                    snippet = item.get("snippet") if isinstance(item.get("snippet"), dict) else {}
+                    resource = (
+                        snippet.get("resourceId") if isinstance(snippet.get("resourceId"), dict) else {}
+                    )
+                    vid = resource.get("videoId")
+                    if not isinstance(vid, str) or not pl.TRACK_ID_PATTERN.fullmatch(vid):
+                        continue
+                    raw_title = _clean_spaces(str(snippet.get("title") or ""))
+                    if not raw_title or raw_title.casefold() in ("deleted video", "private video"):
+                        continue
+                    if vid in seen_in_playlist:
+                        continue
+                    seen_in_playlist.add(vid)
+                    raw_occurrences.append((vid, snippet, music_only))
+                    if vid not in seen_unique:
+                        seen_unique.add(vid)
+                        unique_ids.append(vid)
+                next_page = payload.get("nextPageToken")
+                if not isinstance(next_page, str) or not next_page or next_page in seen_pages:
+                    break
+                seen_pages.add(next_page)
+                page = next_page
+        except publisher.PublishError as exc:
+            if pid not in explicit_ids and ("HTTP 404" in str(exc) or "HTTP 403" in str(exc)):
+                continue
+            raise
+
+    if not raw_occurrences:
+        return [], scanned
+
+    by_id: Dict[str, Dict[str, object]] = {}
+    has_items_field = False
+    for offset in range(0, len(unique_ids), 50):
+        chunk = unique_ids[offset : offset + 50]
+        v_payload = _guarded_youtube_get(
+            transport,
+            token,
+            "videos",
+            {"part": "snippet", "id": ",".join(chunk), "maxResults": "50"},
+            spend=spend,
+            remaining=remaining,
+        )
+        if "items" in v_payload:
+            has_items_field = True
+        for v_item in v_payload.get("items") or []:
+            if isinstance(v_item, dict) and isinstance(v_item.get("id"), str):
+                v_snip = v_item.get("snippet")
+                if isinstance(v_snip, dict):
+                    by_id[v_item["id"]] = v_snip
+
+    parsed_tracks: List[Tuple[str, str, str, bool]] = []
+    for vid, fallback_snip, music_only in raw_occurrences:
+        v_snip = by_id.get(vid)
+        if v_snip is None:
+            if music_only or has_items_field:
+                continue
+            v_snip = fallback_snip
+        if music_only and str(v_snip.get("categoryId") or "") != YOUTUBE_MUSIC_CATEGORY:
+            continue
+        parsed = parse_youtube_snippet(v_snip)
+        if parsed is not None:
+            parsed_tracks.append((vid, parsed[0], parsed[1], parsed[2]))
+
+    return parsed_tracks, scanned
+
+
 def fetch_playlist_tracks(
     token: str,
     playlist_id: str,
@@ -569,76 +771,19 @@ def fetch_playlist_tracks(
     max_pages: int = DEFAULT_MAX_PAGES,
     music_only: bool = False,
 ) -> List[Tuple[str, str, str, bool]]:
-    """Read tracks from a YouTube playlist ID, optionally filtering to categoryId 10 (Music)."""
-    item_snippets: List[Tuple[str, Dict[str, object]]] = []
-    seen_ids = set()
-    seen_pages = set()
-    page: Optional[str] = None
-    pages = 0
-
-    while pages < max_pages:
-        params = {"part": "snippet", "playlistId": playlist_id, "maxResults": "50"}
-        if page:
-            params["pageToken"] = page
-        payload = _guarded_youtube_get(
-            transport, token, "playlistItems", params, spend=spend, remaining=remaining
-        )
-        pages += 1
-        for item in payload.get("items") or []:
-            if not isinstance(item, dict):
-                continue
-            snippet = item.get("snippet") if isinstance(item.get("snippet"), dict) else {}
-            resource = snippet.get("resourceId") if isinstance(snippet.get("resourceId"), dict) else {}
-            vid = resource.get("videoId")
-            if not isinstance(vid, str) or not pl.TRACK_ID_PATTERN.fullmatch(vid):
-                continue
-            raw_title = _clean_spaces(str(snippet.get("title") or ""))
-            if not raw_title or raw_title.casefold() in ("deleted video", "private video"):
-                continue
-            if vid not in seen_ids:
-                seen_ids.add(vid)
-                item_snippets.append((vid, snippet))
-        next_page = payload.get("nextPageToken")
-        if not isinstance(next_page, str) or not next_page or next_page in seen_pages:
-            break
-        seen_pages.add(next_page)
-        page = next_page
-
-    if not item_snippets:
-        return []
-
-    parsed_tracks: List[Tuple[str, str, str, bool]] = []
-    for offset in range(0, len(item_snippets), 50):
-        chunk = item_snippets[offset : offset + 50]
-        ids_csv = ",".join(vid for vid, _ in chunk)
-        v_payload = _guarded_youtube_get(
-            transport,
-            token,
-            "videos",
-            {"part": "snippet", "id": ids_csv, "maxResults": "50"},
-            spend=spend,
-            remaining=remaining,
-        )
-        by_id: Dict[str, Dict[str, object]] = {}
-        for v_item in v_payload.get("items") or []:
-            if isinstance(v_item, dict) and isinstance(v_item.get("id"), str):
-                v_snip = v_item.get("snippet")
-                if isinstance(v_snip, dict):
-                    by_id[v_item["id"]] = v_snip
-
-        for vid, fallback_snip in chunk:
-            v_snip = by_id.get(vid)
-            if v_snip is None:
-                if music_only or "items" in v_payload:
-                    continue
-                v_snip = fallback_snip
-            if music_only and str(v_snip.get("categoryId") or "") != YOUTUBE_MUSIC_CATEGORY:
-                continue
-            parsed = parse_youtube_snippet(v_snip)
-            if parsed is not None:
-                parsed_tracks.append((vid, parsed[0], parsed[1], parsed[2]))
-
-    return parsed_tracks
+    """Read tracks from a single YouTube playlist ID."""
+    tracks, _ = fetch_multi_playlist_tracks(
+        token,
+        [playlist_id],
+        explicit_ids={playlist_id} if not music_only else set(),
+        spend=spend,
+        remaining=remaining,
+        transport=transport,
+        max_pages=max_pages,
+    )
+    if music_only and playlist_id != "LL":
+        return tracks
+    return tracks
 
 
 def fetch_liked_music(
@@ -689,31 +834,262 @@ def fetch_liked_music(
             seen_pages.add(next_page)
             page = next_page
     except publisher.PublishError as exc:
-        if "HTTP 404" in str(exc) or "HTTP 400" in str(exc):
+        if any(code in str(exc) for code in ("HTTP 400", "HTTP 403", "HTTP 404")):
             fallback_to_ll = True
         else:
             raise
 
     if fallback_to_ll or not saw_any_item:
         try:
-            ll_tracks = fetch_playlist_tracks(
+            ll_tracks, _ = fetch_multi_playlist_tracks(
                 token,
-                "LL",
+                ["LL"],
+                explicit_ids=set(),
                 spend=spend,
                 remaining=remaining,
                 transport=transport,
                 max_pages=max_pages,
-                music_only=True,
             )
             for entry in ll_tracks:
                 if entry[0] not in seen_ids:
                     seen_ids.add(entry[0])
                     tracks.append(entry)
         except publisher.PublishError as exc:
-            if "HTTP 404" not in str(exc) and "HTTP 403" not in str(exc):
+            if not any(code in str(exc) for code in ("HTTP 400", "HTTP 403", "HTTP 404")):
                 raise
 
     return tracks
+
+
+def _load_ytmusicapi(home: Path):
+    try:
+        import ytmusicapi  # type: ignore
+
+        return ytmusicapi
+    except ImportError:
+        pass
+
+    for root in (pl.ROOT / ".venv", Path(home) / "venv"):
+        lib_dir = root / "lib"
+        if not lib_dir.is_dir():
+            continue
+        for site in sorted(lib_dir.glob("python*/site-packages")):
+            if site.is_dir() and str(site) not in sys.path:
+                sys.path.insert(0, str(site))
+    try:
+        import ytmusicapi  # type: ignore
+
+        return ytmusicapi
+    except ImportError:
+        return None
+
+
+def _build_ytmusic_client(
+    ytmusicapi_mod,
+    *,
+    env: Mapping[str, str],
+    home: Path,
+    client: Mapping[str, str],
+    access_token: str,
+    refresh_token: str,
+):
+    oauth_cls = getattr(ytmusicapi_mod, "OAuthCredentials", None)
+    if oauth_cls is None:
+        from ytmusicapi.auth.oauth import OAuthCredentials as oauth_cls  # type: ignore
+
+    auth_candidates = [
+        env.get("YTMUSIC_AUTH_FILE") or "",
+        str(Path.home() / ".config" / "pulsemix" / "ytmusic_auth.json"),
+        str(Path(home) / "ytmusic_auth.json"),
+    ]
+    for raw_path in auth_candidates:
+        if not raw_path:
+            continue
+        path = Path(raw_path).expanduser()
+        if not path.exists():
+            continue
+        auth_data = json.loads(path.read_text(encoding="utf-8"))
+        if isinstance(auth_data, dict) and auth_data.get("refresh_token"):
+            cid = (env.get("YTMUSIC_CLIENT_ID") or client["client_id"]).strip()
+            csec = (env.get("YTMUSIC_CLIENT_SECRET") or client["client_secret"]).strip()
+            return ytmusicapi_mod.YTMusic(
+                auth=dict(auth_data),
+                oauth_credentials=oauth_cls(client_id=cid, client_secret=csec),
+            )
+        return ytmusicapi_mod.YTMusic(auth=auth_data)
+
+    token_dict = {
+        "access_token": access_token,
+        "refresh_token": refresh_token,
+        "token_type": "Bearer",
+        "expires_at": int(time.time()) + 3500,
+        "scope": publisher.YOUTUBE_SCOPE,
+    }
+    cid = (env.get("YTMUSIC_CLIENT_ID") or client["client_id"]).strip()
+    csec = (env.get("YTMUSIC_CLIENT_SECRET") or client["client_secret"]).strip()
+    return ytmusicapi_mod.YTMusic(
+        auth=token_dict,
+        oauth_credentials=oauth_cls(client_id=cid, client_secret=csec),
+    )
+
+
+def _parse_ytmusic_history_item(item: Mapping[str, object]) -> Optional[Tuple[str, str, str, bool]]:
+    vid = item.get("videoId")
+    if not isinstance(vid, str) or not pl.TRACK_ID_PATTERN.fullmatch(vid):
+        return None
+    raw_title = _clean_spaces(str(item.get("title") or ""))
+    if not raw_title or raw_title.casefold() in ("deleted video", "private video"):
+        return None
+    inst_hint = bool(_INSTRUMENTAL_RE.search(raw_title))
+    artists_raw = item.get("artists")
+    artist = ""
+    if isinstance(artists_raw, list):
+        for entry in artists_raw:
+            if isinstance(entry, dict):
+                cand = clean_channel_name(str(entry.get("name") or ""))
+                if cand and cand.casefold() not in ("release", "various artists"):
+                    artist = cand
+                    break
+    if artist:
+        title = clean_track_title(raw_title) or raw_title
+        return vid, artist, title, inst_hint
+    parsed = parse_youtube_snippet({"title": raw_title})
+    if parsed is None:
+        return None
+    return vid, parsed[0], parsed[1], parsed[2] or inst_hint
+
+
+def fetch_ytmusic_taste(
+    *,
+    env: Mapping[str, str],
+    home: Path,
+    client: Mapping[str, str],
+    access_token: str,
+    refresh_token: str,
+    excluded_playlist_ids: Set[str],
+    ytmusic_client: Optional[object] = None,
+) -> Tuple[List[Tuple[str, str, str, bool]], List[str], str]:
+    """Read-only optional YouTube Music history and saved library playlists via ytmusicapi."""
+    yt = ytmusic_client
+    if yt is None:
+        mod = _load_ytmusicapi(home)
+        if mod is None:
+            return [], [], "not installed"
+        try:
+            yt = _build_ytmusic_client(
+                mod,
+                env=env,
+                home=home,
+                client=client,
+                access_token=access_token,
+                refresh_token=refresh_token,
+            )
+        except Exception as exc:
+            return [], [], "unreachable (%s)" % exc.__class__.__name__
+
+    saved_playlists: List[str] = []
+    seen_pl = set()
+    get_lib_playlists = getattr(yt, "get_library_playlists", None)
+    if callable(get_lib_playlists):
+        try:
+            rows = get_lib_playlists(limit=None)
+            for row in rows or []:
+                if not isinstance(row, dict):
+                    continue
+                pid = str(row.get("playlistId") or "").strip()
+                title = str(row.get("title") or "")
+                if (
+                    not pid
+                    or pid in _SKIP_YTMUSIC_PLAYLIST_IDS
+                    or not _PLAYLIST_ID_PATTERN.fullmatch(pid)
+                    or _is_pulsemix_playlist(pid, title, excluded_playlist_ids)
+                    or pid in seen_pl
+                ):
+                    continue
+                seen_pl.add(pid)
+                saved_playlists.append(pid)
+        except Exception:
+            pass
+
+    get_history = getattr(yt, "get_history", None)
+    if not callable(get_history):
+        return [], saved_playlists, "unavailable"
+    try:
+        raw_history = get_history()
+    except Exception as exc:
+        return [], saved_playlists, "unreachable (%s)" % exc.__class__.__name__
+
+    history_tracks: List[Tuple[str, str, str, bool]] = []
+    for item in raw_history or []:
+        if isinstance(item, dict):
+            parsed = _parse_ytmusic_history_item(item)
+            if parsed is not None:
+                history_tracks.append(parsed)
+    return history_tracks, saved_playlists, "imported"
+
+
+def aggregate_taste_tracks(
+    occurrences: Sequence[Tuple[str, str, str, bool]],
+    *,
+    existing_by_id: Optional[Mapping[str, pl.Track]] = None,
+) -> List[pl.Track]:
+    """Combine track appearances across playlists, likes, and history into weighted Tracks."""
+    prior = existing_by_id or {}
+    order: List[str] = []
+    records: Dict[str, Dict[str, object]] = {}
+    song_to_vid: Dict[Tuple[str, str], str] = {}
+
+    for vid, artist, title, inst_hint in occurrences:
+        song_key: Optional[Tuple[str, str]] = None
+        if artist.casefold() != "unknown artist":
+            na, nt = _norm_key(artist), _norm_key(title)
+            if na and nt:
+                song_key = (na, nt)
+
+        target_vid = vid
+        if target_vid not in records and song_key is not None and song_key in song_to_vid:
+            existing_vid = song_to_vid[song_key]
+            if vid in prior and existing_vid not in prior:
+                # Migrate accumulated weight onto the video ID that already exists in catalog/feedback
+                entry = records.pop(existing_vid)
+                entry["id"] = vid
+                records[vid] = entry
+                song_to_vid[song_key] = vid
+                order = [vid if item == existing_vid else item for item in order]
+                target_vid = vid
+            else:
+                target_vid = existing_vid
+
+        if target_vid not in records:
+            records[target_vid] = {
+                "id": target_vid,
+                "artist": artist,
+                "title": title,
+                "instrumental": bool(inst_hint),
+                "weight": 1.0,
+            }
+            order.append(target_vid)
+            if song_key is not None:
+                song_to_vid[song_key] = target_vid
+        else:
+            rec = records[target_vid]
+            rec["weight"] = float(rec["weight"]) + 1.0
+            rec["instrumental"] = bool(rec["instrumental"]) or bool(inst_hint)
+            if str(rec["artist"]).casefold() == "unknown artist" and artist.casefold() != "unknown artist":
+                rec["artist"] = artist
+                rec["title"] = title
+
+    return [
+        pl.Track(
+            id=str(records[vid]["id"]),
+            artist=str(records[vid]["artist"]),
+            title=str(records[vid]["title"]),
+            instrumental=bool(records[vid]["instrumental"]),
+            familiar=True,
+            weight=float(records[vid]["weight"]),
+        )
+        for vid in order
+    ]
 
 
 def write_catalog(path: Path, tracks: Sequence[pl.Track]) -> None:
@@ -736,6 +1112,7 @@ def write_catalog(path: Path, tracks: Sequence[pl.Track]) -> None:
             "energy": track.energy,
             "instrumental": bool(track.instrumental),
             "familiar": bool(track.familiar),
+            "weight": int(track.weight) if float(track.weight).is_integer() else round(float(track.weight), 2),
         }
         for track in tracks
     ]
@@ -786,8 +1163,9 @@ def import_likes(
     if_connected: bool = False,
     max_pages: int = DEFAULT_MAX_PAGES,
     transport: Transport = urllib_transport,
+    ytmusic_client: Optional[object] = None,
 ) -> Dict[str, object]:
-    """Sync liked music (+ optional playlists) to catalog.json (0600) and enrich BPM/energy."""
+    """Build catalog.json (0600) from all own/saved playlists, likes, and YTMusic history."""
     import mix
 
     db_path = Path(db_path)
@@ -797,7 +1175,8 @@ def import_likes(
         if catalog_path is not None
         else pl.default_catalog(env, home=home)
     )
-    playlist_ids = _resolve_playlist_args(playlists, env)
+    explicit_playlist_ids = _resolve_playlist_args(playlists, env)
+    explicit_set = set(explicit_playlist_ids)
 
     client_file, refresh_token = publisher.resolve_youtube_credentials(env, home)
     if not client_file or not refresh_token:
@@ -818,12 +1197,53 @@ def import_likes(
         except (OSError, ValueError):
             existing_by_id = {}
 
+    managed_ids = set(pl.managed_playlist_ids(db_path)) - explicit_set
+
     with mix._publish_lock(home):
         client = publisher.load_client(client_file)
         token = publisher.access_token(client, refresh_token, transport)
         spend = lambda units: pl.spend_quota(db_path, units)
         remaining = lambda: publisher.QUOTA_BUDGET - pl.quota_used(db_path)
 
+        # 1. Read-only optional YouTube Music history + saved library playlists (0 Data API quota)
+        history_rows, ytmusic_playlist_ids, history_status = fetch_ytmusic_taste(
+            env=env,
+            home=home,
+            client=client,
+            access_token=token,
+            refresh_token=refresh_token,
+            excluded_playlist_ids=managed_ids,
+            ytmusic_client=ytmusic_client,
+        )
+
+        # 2. All user-owned & channel-saved playlists (playlists.list mine=true + channelSections)
+        owned_playlist_ids = fetch_user_playlist_ids(
+            token,
+            excluded_ids=managed_ids,
+            spend=spend,
+            remaining=remaining,
+            transport=transport,
+            max_pages=max_pages,
+        )
+
+        all_playlist_ids: List[str] = []
+        seen_playlists = set()
+        for pid in list(owned_playlist_ids) + list(ytmusic_playlist_ids) + list(explicit_playlist_ids):
+            if pid not in seen_playlists:
+                seen_playlists.add(pid)
+                all_playlist_ids.append(pid)
+
+        playlist_rows, scanned_playlists = fetch_multi_playlist_tracks(
+            token,
+            all_playlist_ids,
+            explicit_ids=explicit_set,
+            spend=spend,
+            remaining=remaining,
+            transport=transport,
+            max_pages=max_pages,
+        )
+
+        # 3. Liked music videos as one source among others
         liked_rows = fetch_liked_music(
             token,
             spend=spend,
@@ -831,43 +1251,15 @@ def import_likes(
             transport=transport,
             max_pages=max_pages,
         )
-        raw_tracks: List[pl.Track] = []
-        seen_ids = set()
-        for vid, artist, title, inst_hint in liked_rows:
-            if vid not in seen_ids:
-                seen_ids.add(vid)
-                raw_tracks.append(
-                    pl.Track(id=vid, artist=artist, title=title, instrumental=inst_hint, familiar=True)
-                )
-        liked_count = len(raw_tracks)
 
-        playlist_added = 0
-        for pid in playlist_ids:
-            extra_rows = fetch_playlist_tracks(
-                token,
-                pid,
-                spend=spend,
-                remaining=remaining,
-                transport=transport,
-                max_pages=max_pages,
-                music_only=(pid == "LL"),
-            )
-            for vid, artist, title, inst_hint in extra_rows:
-                if vid not in seen_ids:
-                    seen_ids.add(vid)
-                    raw_tracks.append(
-                        pl.Track(
-                            id=vid,
-                            artist=artist,
-                            title=title,
-                            instrumental=inst_hint,
-                            familiar=True,
-                        )
-                    )
-                    playlist_added += 1
+        combined_occurrences = list(playlist_rows) + list(liked_rows) + list(history_rows)
+        weighted_tracks = aggregate_taste_tracks(
+            combined_occurrences,
+            existing_by_id=existing_by_id,
+        )
 
         enriched_tracks, newly_enriched, cache_hits = enrich_tracks(
-            raw_tracks,
+            weighted_tracks,
             db_path=db_path,
             existing_by_id=existing_by_id,
             enrich=enrich,
@@ -875,13 +1267,19 @@ def import_likes(
         )
         write_catalog(target_catalog, enriched_tracks)
 
+    max_weight = max((track.weight for track in enriched_tracks), default=0.0)
     return {
         "status": "imported",
         "catalog": str(target_catalog),
         "tracks": len(enriched_tracks),
-        "liked_tracks": liked_count,
-        "playlist_tracks": playlist_added,
-        "playlists": playlist_ids,
+        "playlists_scanned": scanned_playlists,
+        "playlist_tracks": len(playlist_rows),
+        "liked_tracks": len(liked_rows),
+        "history_tracks": len(history_rows),
+        "history_status": history_status,
+        "multi_source_tracks": sum(1 for t in enriched_tracks if t.weight > 1.0),
+        "max_weight": int(max_weight) if float(max_weight).is_integer() else round(float(max_weight), 2),
+        "playlists": all_playlist_ids,
         "known_bpm": sum(1 for t in enriched_tracks if t.bpm is not None),
         "known_energy": sum(1 for t in enriched_tracks if t.energy is not None),
         "enriched": newly_enriched,
@@ -890,23 +1288,31 @@ def import_likes(
     }
 
 
+import_catalog = import_likes
+
+
 def print_import(report: Mapping[str, object], as_json: bool) -> None:
     if as_json:
         print(json.dumps(dict(report), indent=2, sort_keys=True))
         return
     if report.get("status") != "imported":
-        print("import-likes: %s (%s)" % (report.get("status"), report.get("reason") or ""))
+        print("import: %s (%s)" % (report.get("status"), report.get("reason") or ""))
         return
     print(
         "catalog: %s (%d track(s), mode 600)"
         % (report["catalog"], int(report["tracks"]))
     )
     print(
-        "sources: %d liked music, %d from %d playlist(s)"
+        "sources: %d playlist(s) (%d item(s)), %d liked, %d history play(s) [%s]; "
+        "%d repeated track(s) (max weight %s)"
         % (
-            int(report["liked_tracks"]),
+            int(report.get("playlists_scanned") or 0),
             int(report["playlist_tracks"]),
-            len(report.get("playlists") or []),
+            int(report["liked_tracks"]),
+            int(report.get("history_tracks") or 0),
+            report.get("history_status") or "skipped",
+            int(report.get("multi_source_tracks") or 0),
+            report.get("max_weight") or 0,
         )
     )
     print(
@@ -920,6 +1326,6 @@ def print_import(report: Mapping[str, object], as_json: bool) -> None:
     )
     if int(report["tracks"]) < pl.MIN_LINKS:
         print(
-            "note: PulseMix mixes need at least %d tracks; like more songs or pass --playlist <id>"
+            "note: PulseMix mixes need at least %d tracks; create/save a YouTube playlist or pass --playlist <id>"
             % pl.MIN_LINKS
         )

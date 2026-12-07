@@ -1,5 +1,5 @@
 [Unit]
-Description=PulseMix refresh liked-music catalog
+Description=PulseMix refresh taste catalog (playlists, likes, history)
 Wants=network-online.target
 After=network-online.target
 

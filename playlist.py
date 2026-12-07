@@ -8,6 +8,7 @@ and run history live in a local SQLite file.
 import argparse
 import hashlib
 import json
+import math
 import os
 import re
 import sqlite3
@@ -145,6 +146,8 @@ FAMILIAR_BONUS = 0.02
 ARTIST_SEED_BONUS = 0.20
 FEATURE_SEED_WEIGHT = 0.15
 OVERALL_FEEDBACK_CAP = 0.30
+TASTE_WEIGHT_SCALE = 0.12
+TASTE_WEIGHT_CAP = 0.36
 
 VERDICTS = ("like", "dislike", "skip")
 VERDICT_WEIGHTS = {"like": 0.45, "dislike": -0.55, "skip": -0.20}
@@ -160,6 +163,7 @@ class Track:
     energy: Optional[float] = None
     instrumental: bool = False
     familiar: bool = True
+    weight: float = 1.0
 
 
 @dataclass(frozen=True)
@@ -358,6 +362,11 @@ def load_tracks(path: Path) -> List[Track]:
         if not isinstance(instrumental, bool) or not isinstance(familiar, bool):
             raise ValueError("%s: instrumental and familiar must be booleans" % where)
 
+        raw_weight = entry.get("weight")
+        weight = 1.0 if raw_weight is None else _number(raw_weight, "weight", where)
+        if weight is None or weight <= 0.0:
+            raise ValueError("%s: weight must be positive" % where)
+
         tracks.append(
             Track(
                 id=track_id,
@@ -367,6 +376,7 @@ def load_tracks(path: Path) -> List[Track]:
                 energy=energy,
                 instrumental=instrumental,
                 familiar=familiar,
+                weight=weight,
             )
         )
     return tracks
@@ -458,6 +468,13 @@ def _band_distance(value: float, low: float, high: float, scale: float) -> float
     return 0.0
 
 
+def taste_bonus(weight: float) -> float:
+    """Boost tracks that appear repeatedly across playlists, likes, and listening history."""
+    if weight <= 1.0:
+        return 0.0
+    return min(TASTE_WEIGHT_CAP, TASTE_WEIGHT_SCALE * math.log(weight))
+
+
 def score_track(
     track: Track,
     band: Mode,
@@ -473,7 +490,7 @@ def score_track(
         score += band.instrumental_bonus
     if track.familiar:
         score += FAMILIAR_BONUS
-    return score + seed_affinity(track, seeds) + boost
+    return score + taste_bonus(track.weight) + seed_affinity(track, seeds) + boost
 
 
 def _tie_breaker(mode: str, hard: bool, track_id: str) -> str:
@@ -859,6 +876,16 @@ def get_playlist_id(db_path: Path, key: str) -> Optional[str]:
     return row["playlist_id"] if row else None
 
 
+def managed_playlist_ids(db_path: Path) -> List[str]:
+    path = Path(db_path)
+    if not path.exists():
+        return []
+    init_db(path)
+    with _database(path) as conn:
+        rows = conn.execute("SELECT playlist_id FROM playlists").fetchall()
+    return [str(row["playlist_id"]) for row in rows if row["playlist_id"]]
+
+
 def set_playlist_id(db_path: Path, key: str, playlist_id: str) -> None:
     init_db(db_path)
     with _database(db_path) as conn:
@@ -1221,7 +1248,7 @@ def _mode_arg(value: str) -> str:
         raise argparse.ArgumentTypeError(str(exc))
 
 
-SUBCOMMANDS = {"build", "feedback", "status", "run", "doctor", "connect", "import-likes", "mcp"}
+SUBCOMMANDS = {"build", "feedback", "status", "run", "doctor", "connect", "import", "import-likes", "mcp"}
 
 
 def _expand_shorthand(argv: Sequence[str]) -> List[str]:
@@ -1318,7 +1345,8 @@ def _parser() -> argparse.ArgumentParser:
 
     import_likes_p = subparsers.add_parser(
         "import-likes",
-        help="import liked YouTube music (plus optional --playlist IDs) into catalog.json and enrich BPM/energy",
+        aliases=["import"],
+        help="build catalog.json from all own/saved YouTube playlists, likes, and optional YTMusic history",
     )
     import_likes_p.add_argument(
         "--playlist",
@@ -1356,7 +1384,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     env = runtime_env()
     if getattr(args, "db", None):
         db_path = Path(args.db)
-    elif args.command in ("connect", "import-likes") and not env.get("PULSEMIX_HOME"):
+    elif args.command in ("connect", "import-likes", "import") and not env.get("PULSEMIX_HOME"):
         db_path = Path.home() / ".local" / "share" / "pulsemix" / "playlist.sqlite"
     else:
         db_path = default_db(env)
@@ -1390,7 +1418,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
             return mcp_server.serve_stdio(db_path_override=Path(args.db) if args.db else None)
 
-        if args.command == "import-likes":
+        if args.command in ("import-likes", "import"):
             import catalog
             import connectors
             import publisher

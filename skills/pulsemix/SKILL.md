@@ -16,7 +16,7 @@ Prefer the `playlist` MCP tool when available (`mcp__playlist__playlist`), or ru
 | `"👍"` / `"like"` on a mix | `{"verdict": "like", "message_id": "<id>"}` | `playlist feedback --run last --verdict like` |
 | `"👎"` / `"dislike"` on a mix | `{"verdict": "dislike", "message_id": "<id>"}` | `playlist feedback --run last --verdict dislike` |
 | `"skip track N"` | `{"verdict": "skip", "position": N, "message_id": "<id>"}` | `playlist feedback --run last --position N --verdict skip` |
-| `"refresh liked songs"` / `"import likes"` | `{"action": "import-likes"}` | `playlist import-likes` |
+| `"refresh catalog"` / `"import playlists"` | `{"action": "import"}` | `playlist import` |
 | `"is PulseMix set up"` / status | `{"action": "doctor"}` | `playlist doctor` |
 
 Pass `message_id` when a Telegram message ID is known so retries are deduplicated.

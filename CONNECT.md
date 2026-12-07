@@ -19,24 +19,25 @@ chmod 600 ~/.config/pulsemix/env
 nano ~/.config/pulsemix/env
 ```
 
-## 1. Track catalog (automatic from your YouTube likes)
+## 1. Track catalog (automatic from your playlists, likes & history)
 
 No manual JSON file is required. `PULSEMIX_CATALOG` defaults to `~/.local/share/pulsemix/catalog.json` (falling back to `fixtures/tracks.json` until your catalog is imported).
 
-As soon as step 4 (`playlist connect youtube --code ...`) succeeds, PulseMix automatically runs `playlist import-likes` once, and `pulsemix-import-likes.timer` refreshes it weekly (Sundays at `07:00` `America/Denver`):
+As soon as step 4 (`playlist connect youtube --code ...`) succeeds, PulseMix automatically runs `playlist import-likes` (`playlist import`) once, and `pulsemix-import-likes.timer` refreshes it weekly (Sundays at `07:00` `America/Denver`):
 
-- Reads your liked music via the official YouTube Data API v3 (`videos.list` with `myRating=like`, Music category `10` only, paginated within the 8,000-unit daily quota guard, with `'LL'` liked-playlist fallback).
-- Parses clean `artist` and `title` fields from YouTube and YouTube Music Art Track metadata, then enriches `bpm` and `energy` via the SQLite feature cache (`ReccoBeats` + `Deezer`).
-- Writes `~/.local/share/pulsemix/catalog.json` atomically (`chmod 600`).
+- **All owned & saved playlists**: Reads every playlist on your account (`playlists.list` `mine=true`, channel-section saved playlists, and any extra `--playlist <id>` / `PULSEMIX_PLAYLISTS`, excluding PulseMix's own `"PulseMix - ..."` mixes) and imports every playable item across all pages within the 8,000-unit daily quota guard.
+- **Liked music**: Includes liked music videos (`videos.list` `myRating=like` / `'LL'`, Music category `10`) as one source among others, so the catalog works even if you rarely press Like.
+- **YouTube Music listening history (optional, read-only)**: If `ytmusicapi` is installed and reachable (using your OAuth session or an optional `~/.config/pulsemix/ytmusic_auth.json` / `YTMUSIC_AUTH_FILE`), reads `get_history()` and saved library playlists read-only.
+- **Frequency weighting & audio features**: Weights each track by how often it appears across your playlists, likes, and listening history, parses `artist` and `title`, enriches `bpm` and `energy` via the SQLite feature cache (`ReccoBeats` + `Deezer`), and writes `~/.local/share/pulsemix/catalog.json` atomically (`chmod 600`).
 
-You can also refresh on demand or include existing YouTube playlists anytime:
+You can also refresh on demand or include additional third-party playlist IDs/URLs anytime:
 
 ```sh
-playlist import-likes
+playlist import
 playlist import-likes --playlist 'PLxxxxxxxxxxxxxxxx'
 ```
 
-To include extra playlists on every weekly refresh, set `PULSEMIX_PLAYLISTS=PLxxx,PLyyy` in `~/.config/pulsemix/env`.
+To include extra third-party playlists on every weekly refresh, set `PULSEMIX_PLAYLISTS=PLxxx,PLyyy` in `~/.config/pulsemix/env`.
 
 ## 2. Garmin Personal API key
 
@@ -80,7 +81,7 @@ The refresh token is saved to `~/.local/share/pulsemix/oura_token.json` (`chmod 
 
 ## 4. Google OAuth client for the YouTube Data API
 
-Imports your liked music catalog (`playlist import-likes`) and publishes private playlists (`PulseMix - morning`, `PulseMix - gym`, `PulseMix - wind-down`, etc.) via the official YouTube Data API v3 within an 8,000-unit daily guard (default free quota is 10,000 units/day; no billing required).
+Imports your YouTube taste catalog (all own/saved playlists, liked music, and optional read-only YTMusic history) and publishes private playlists (`PulseMix - morning`, `PulseMix - gym`, `PulseMix - wind-down`, etc.) via the official YouTube Data API v3 within an 8,000-unit daily guard (default free quota is 10,000 units/day; no billing required).
 
 1. In <https://console.cloud.google.com/>, create a new project (e.g. `pulsemix`) with **no billing account**.
 2. Open **APIs & Services -> Library**, search for **YouTube Data API v3**, and click **Enable**.
