@@ -19,31 +19,24 @@ chmod 600 ~/.config/pulsemix/env
 nano ~/.config/pulsemix/env
 ```
 
-## 1. Track catalog (your YouTube Music favorites)
+## 1. Track catalog (automatic from your YouTube likes)
 
-Create `~/.local/share/pulsemix/catalog.json` (`chmod 600`) as a JSON array of 50–100 tracks matching `fixtures/tracks_tempo.json`:
+No manual JSON file is required. `PULSEMIX_CATALOG` defaults to `~/.local/share/pulsemix/catalog.json` (falling back to `fixtures/tracks.json` until your catalog is imported).
 
-```json
-[
-  {
-    "id": "11CharVidID",
-    "artist": "Artist Name",
-    "title": "Track Title",
-    "bpm": 128,
-    "energy": 0.84,
-    "instrumental": false,
-    "familiar": true
-  }
-]
-```
+As soon as step 4 (`playlist connect youtube --code ...`) succeeds, PulseMix automatically runs `playlist import-likes` once, and `pulsemix-import-likes.timer` refreshes it weekly (Sundays at `07:00` `America/Denver`):
 
-`bpm`, `energy`, `instrumental`, and `familiar` are optional (`id` is the 11-character YouTube video ID). Set in `~/.config/pulsemix/env`:
+- Reads your liked music via the official YouTube Data API v3 (`videos.list` with `myRating=like`, Music category `10` only, paginated within the 8,000-unit daily quota guard, with `'LL'` liked-playlist fallback).
+- Parses clean `artist` and `title` fields from YouTube and YouTube Music Art Track metadata, then enriches `bpm` and `energy` via the SQLite feature cache (`ReccoBeats` + `Deezer`).
+- Writes `~/.local/share/pulsemix/catalog.json` atomically (`chmod 600`).
+
+You can also refresh on demand or include existing YouTube playlists anytime:
 
 ```sh
-PULSEMIX_CATALOG=/home/kotrai/.local/share/pulsemix/catalog.json
+playlist import-likes
+playlist import-likes --playlist 'PLxxxxxxxxxxxxxxxx'
 ```
 
-Until `PULSEMIX_CATALOG` is set, runs use `fixtures/tracks.json`.
+To include extra playlists on every weekly refresh, set `PULSEMIX_PLAYLISTS=PLxxx,PLyyy` in `~/.config/pulsemix/env`.
 
 ## 2. Garmin Personal API key
 
@@ -87,7 +80,7 @@ The refresh token is saved to `~/.local/share/pulsemix/oura_token.json` (`chmod 
 
 ## 4. Google OAuth client for the YouTube Data API
 
-Publishes private playlists (`PulseMix - morning`, `PulseMix - gym`, `PulseMix - wind-down`, etc.) via the official YouTube Data API v3 within an 8,000-unit daily guard (default free quota is 10,000 units/day; no billing required).
+Imports your liked music catalog (`playlist import-likes`) and publishes private playlists (`PulseMix - morning`, `PulseMix - gym`, `PulseMix - wind-down`, etc.) via the official YouTube Data API v3 within an 8,000-unit daily guard (default free quota is 10,000 units/day; no billing required).
 
 1. In <https://console.cloud.google.com/>, create a new project (e.g. `pulsemix`) with **no billing account**.
 2. Open **APIs & Services -> Library**, search for **YouTube Data API v3**, and click **Enable**.
@@ -118,7 +111,7 @@ Publishes private playlists (`PulseMix - morning`, `PulseMix - gym`, `PulseMix -
    playlist connect youtube --code 'PASTE_FULL_REDIRECT_URL_HERE'
    ```
 
-The refresh token is saved to `~/.local/share/pulsemix/google_token.json` (`chmod 600`).
+The refresh token is saved to `~/.local/share/pulsemix/google_token.json` (`chmod 600`), and `playlist import-likes` runs immediately to populate `~/.local/share/pulsemix/catalog.json` (`chmod 600`).
 
 ## 5. Telegram (already set up in kotrai)
 

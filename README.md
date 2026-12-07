@@ -3,9 +3,10 @@
 PulseMix builds playlists adapted to your activity (`morning`, `gym`, `drive`, `study`, `wind down`) and recent Garmin or Oura recovery readings compared against your baseline.
 
 It runs out of the box on synthetic JSON fixtures with Python 3.8+ stdlib only, and switches cleanly to live services as you connect them:
+- **Catalog**: Automatic liked-music sync (`playlist import-likes`, plus optional `--playlist <id>`) via the official YouTube Data API v3 (`videos.list` `myRating=like`, Music category `10`, paginated within the quota guard) into `~/.local/share/pulsemix/catalog.json` (`chmod 600`, default `PULSEMIX_CATALOG`), enriched with cached BPM/energy from ReccoBeats and Deezer.
 - **Wearables**: Garmin Connect Personal API (`GARMIN_PERSONAL_KEY`) and Oura API v2 OAuth, falling back to fixtures whenever unconnected or unreachable.
 - **Publishing**: Private YouTube playlists via the official YouTube Data API v3 (`playlist connect youtube`, with PKCE, 8,000-unit rolling quota guard, insert-before-delete updates, and direct-link fallback).
-- **Triggers**: Systemd user timers (`08:00`, `16:30` pre-workout, `21:00` `America/Denver`) plus a `playlist` CLI and stdio MCP server (`playlist mcp`) for kotrai threads and `@katroibot`.
+- **Triggers**: Systemd user timers (`08:00`, `16:30` pre-workout, `21:00` `America/Denver`, plus weekly `pulsemix-import-likes.timer`) alongside a `playlist` CLI and stdio MCP server (`playlist mcp`) for kotrai threads and `@katroibot`.
 
 ## Quick start (fixture mode, no credentials)
 

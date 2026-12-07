@@ -5,16 +5,19 @@ import sys
 from pathlib import Path
 from typing import Callable, Dict, Mapping, Optional
 
+import catalog
 import connectors
 import mix
 import playlist as pl
+import publisher
 
 PLAYLIST_TOOL = {
     "name": "playlist",
     "description": (
         "Build and publish a PulseMix playlist for Adam ('gym', 'hard gym', 'drive', 'study', "
         "'wind down', 'morning'), record 👍/👎 or 'skip track N' feedback on the last mix, "
-        "or check connector setup ('doctor'/'status'). Never passes raw wearable readings or tokens."
+        "import/refresh liked YouTube music ('import-likes'), or check connector setup ('doctor'/'status'). "
+        "Never passes raw wearable readings or tokens."
     ),
     "inputSchema": {
         "type": "object",
@@ -55,9 +58,14 @@ PLAYLIST_TOOL = {
                 "type": "string",
                 "description": "Optional Telegram/chat message ID so retries are deduplicated.",
             },
+            "playlists": {
+                "type": "array",
+                "items": {"type": "string"},
+                "description": "Optional YouTube playlist IDs or URLs to include with 'import-likes'.",
+            },
             "action": {
                 "type": "string",
-                "enum": ["run", "feedback", "doctor", "status"],
+                "enum": ["run", "feedback", "doctor", "status", "import-likes"],
                 "description": "Optional explicit action; inferred automatically from mode or verdict when omitted.",
             },
         },
@@ -111,9 +119,35 @@ def call_playlist_tool(
         return {"content": [{"type": "text", "text": text}], "isError": False}
 
     if action == "status":
-        catalog = Path(fixtures or env.get("PULSEMIX_CATALOG") or pl.DEFAULT_FIXTURES)
-        report = pl.status_report(db_path, catalog)
+        catalog_path = pl.resolve_catalog(env, home=Path(db_path).parent, fixtures=fixtures)
+        report = pl.status_report(db_path, catalog_path)
         return {"content": [{"type": "text", "text": json.dumps(report, indent=2, sort_keys=True)}], "isError": False}
+
+    if action == "import-likes":
+        raw_playlists = arguments.get("playlists") or []
+        playlist_args = [str(item) for item in raw_playlists] if isinstance(raw_playlists, list) else []
+        report = catalog.import_likes(
+            db_path=db_path,
+            env=env,
+            playlists=playlist_args,
+            transport=transport,
+        )
+        summary = (
+            "Catalog refreshed: %s (%d tracks; %d liked music, %d from playlists; %d BPM, %d energy)"
+            % (
+                report["catalog"],
+                int(report["tracks"]),
+                int(report["liked_tracks"]),
+                int(report["playlist_tracks"]),
+                int(report["known_bpm"]),
+                int(report["known_energy"]),
+            )
+        )
+        return {
+            "content": [{"type": "text", "text": summary}],
+            "structuredContent": report,
+            "isError": False,
+        }
 
     if action == "feedback":
         verdict = str(arguments.get("verdict") or "").strip().lower()
@@ -215,7 +249,7 @@ def handle_rpc(
                 env=env_fn(),
                 transport=transport,
             )
-        except (ValueError, OSError, connectors.ConnectorError) as exc:
+        except (ValueError, OSError, connectors.ConnectorError, publisher.PublishError) as exc:
             result = {"content": [{"type": "text", "text": "error: %s" % exc}], "isError": True}
         return {"jsonrpc": "2.0", "id": msg_id, "result": result}
 

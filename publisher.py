@@ -185,7 +185,7 @@ def access_token(
     return str(payload["access_token"])
 
 
-def _api(
+def youtube_api(
     transport: Transport,
     token: str,
     method: str,
@@ -206,6 +206,9 @@ def _api(
     if isinstance(payload, dict) and isinstance(payload.get("error"), dict):
         reason = str(payload["error"].get("message", ""))[:160]
     raise PublishError("YouTube %s returned HTTP %s %s" % (path.split("/")[0], status, reason))
+
+
+_api = youtube_api
 
 
 def _list_item_ids(transport: Transport, token: str, playlist_id: str) -> List[str]:

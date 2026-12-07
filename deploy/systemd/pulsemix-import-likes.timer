@@ -1,0 +1,10 @@
+[Unit]
+Description=PulseMix weekly liked-music catalog refresh, Sun 07:00 Mountain
+
+[Timer]
+OnCalendar=Sun *-*-* 07:00:00 America/Denver
+Persistent=true
+Unit=pulsemix-import-likes.service
+
+[Install]
+WantedBy=timers.target

@@ -22,6 +22,7 @@ from typing import Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
 ROOT = Path(__file__).resolve().parent
 DEFAULT_FIXTURES = ROOT / "fixtures" / "tracks.json"
+DEFAULT_CATALOG = Path.home() / ".local" / "share" / "pulsemix" / "catalog.json"
 DEFAULT_HOME = Path(os.environ.get("PULSEMIX_HOME") or (ROOT / "local"))
 DEFAULT_DB = DEFAULT_HOME / "playlist.sqlite"
 
@@ -74,14 +75,60 @@ def default_home(env: Optional[Mapping[str, str]] = None, home_dir: Optional[Pat
         return Path(active["PULSEMIX_HOME"]).expanduser()
     base_home = Path(home_dir) if home_dir is not None else Path.home()
     server_share = base_home / ".local" / "share" / "pulsemix"
-    server_env = base_home / ".config" / "pulsemix" / "env"
-    if server_share.exists() or server_env.exists():
+    server_cfg = base_home / ".config" / "pulsemix"
+    if server_share.exists() or server_cfg.exists():
         return server_share
     return ROOT / "local"
 
 
 def default_db(env: Optional[Mapping[str, str]] = None, home_dir: Optional[Path] = None) -> Path:
     return default_home(env, home_dir=home_dir) / "playlist.sqlite"
+
+
+def default_catalog(
+    env: Optional[Mapping[str, str]] = None,
+    home: Optional[Path] = None,
+    home_dir: Optional[Path] = None,
+) -> Path:
+    active = env if env is not None else os.environ
+    configured = (active.get("PULSEMIX_CATALOG") or "").strip()
+    if configured:
+        return Path(configured).expanduser()
+    if home is not None:
+        return Path(home) / "catalog.json"
+    target_home = default_home(active, home_dir=home_dir)
+    if target_home == ROOT / "local":
+        base_home = Path(home_dir) if home_dir is not None else Path.home()
+        return base_home / ".local" / "share" / "pulsemix" / "catalog.json"
+    return target_home / "catalog.json"
+
+
+def resolve_catalog(
+    env: Optional[Mapping[str, str]] = None,
+    home: Optional[Path] = None,
+    fixtures: Optional[Path] = None,
+    home_dir: Optional[Path] = None,
+) -> Path:
+    if fixtures is not None:
+        return Path(fixtures)
+    active = env if env is not None else os.environ
+    configured = (active.get("PULSEMIX_CATALOG") or "").strip()
+    candidate = default_catalog(active, home=home, home_dir=home_dir)
+    if configured:
+        default_unconfigured = default_catalog({}, home=home, home_dir=home_dir)
+        base_default = (
+            (Path(home_dir) if home_dir is not None else Path.home())
+            / ".local"
+            / "share"
+            / "pulsemix"
+            / "catalog.json"
+        )
+        if candidate.exists() or (candidate != default_unconfigured and candidate != base_default):
+            return candidate
+        return DEFAULT_FIXTURES
+    if candidate.exists():
+        return candidate
+    return DEFAULT_FIXTURES
 
 TRACK_ID_RE = r"^[A-Za-z0-9_-]{11}$"
 TRACK_ID_PATTERN = re.compile(TRACK_ID_RE)
@@ -541,6 +588,14 @@ CREATE TABLE IF NOT EXISTS processed_messages (
     message_key TEXT PRIMARY KEY,
     created_at TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS feature_cache (
+    cache_key TEXT PRIMARY KEY,
+    bpm REAL,
+    energy REAL,
+    instrumental INTEGER,
+    source TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
 """
 
 # Columns added after the first release; ALTER runs once per missing column.
@@ -847,6 +902,54 @@ def spend_quota(db_path: Path, units: int) -> None:
         conn.execute("INSERT INTO quota_spend (spent_at, units) VALUES (?, ?)", (_now(), units))
 
 
+def get_cached_features(db_path: Path, cache_key: str) -> Optional[Dict[str, object]]:
+    path = Path(db_path)
+    if not path.exists():
+        return None
+    init_db(path)
+    with _database(path) as conn:
+        row = conn.execute(
+            "SELECT bpm, energy, instrumental, source, updated_at FROM feature_cache WHERE cache_key = ?",
+            (cache_key,),
+        ).fetchone()
+    if row is None:
+        return None
+    inst = None if row["instrumental"] is None else bool(row["instrumental"])
+    return {
+        "bpm": row["bpm"],
+        "energy": row["energy"],
+        "instrumental": inst,
+        "source": row["source"],
+        "updated_at": row["updated_at"],
+    }
+
+
+def set_cached_features(
+    db_path: Path,
+    cache_key: str,
+    bpm: Optional[float],
+    energy: Optional[float],
+    instrumental: Optional[bool],
+    source: str,
+) -> None:
+    init_db(db_path)
+    inst_val = None if instrumental is None else int(bool(instrumental))
+    with _database(db_path) as conn:
+        conn.execute(
+            """
+            INSERT INTO feature_cache (cache_key, bpm, energy, instrumental, source, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?)
+            ON CONFLICT(cache_key) DO UPDATE SET
+                bpm = excluded.bpm,
+                energy = excluded.energy,
+                instrumental = excluded.instrumental,
+                source = excluded.source,
+                updated_at = excluded.updated_at
+            """,
+            (cache_key, bpm, energy, inst_val, source, _now()),
+        )
+
+
 def _feedback_rows(conn: sqlite3.Connection) -> List[FeedbackRow]:
     rows = conn.execute(
         "SELECT track_id, mode, verdict FROM feedback ORDER BY mode, track_id"
@@ -1118,7 +1221,7 @@ def _mode_arg(value: str) -> str:
         raise argparse.ArgumentTypeError(str(exc))
 
 
-SUBCOMMANDS = {"build", "feedback", "status", "run", "doctor", "connect", "mcp"}
+SUBCOMMANDS = {"build", "feedback", "status", "run", "doctor", "connect", "import-likes", "mcp"}
 
 
 def _expand_shorthand(argv: Sequence[str]) -> List[str]:
@@ -1170,7 +1273,7 @@ def _parser() -> argparse.ArgumentParser:
                        help="liked seed track (repeatable)")
     build.add_argument("--count", type=int, default=DEFAULT_COUNT,
                        help="links to include (%d-%d, default %d)" % (MIN_LINKS, MAX_LINKS, DEFAULT_COUNT))
-    build.add_argument("--fixtures", default=str(DEFAULT_FIXTURES))
+    build.add_argument("--fixtures", default=None)
     build.add_argument("--db", default=None)
     build.add_argument("--json", action="store_true")
 
@@ -1209,7 +1312,38 @@ def _parser() -> argparse.ArgumentParser:
     connect = subparsers.add_parser("connect", help="connect Oura or YouTube (prints URL, or exchanges --code)")
     connect.add_argument("service", choices=("oura", "youtube"))
     connect.add_argument("--code", help="authorization code or full redirect URL")
+    connect.add_argument("--playlist", action="append", default=[], metavar="PLAYLIST_ID",
+                         help="for youtube: also import tracks from this playlist ID or URL (repeatable)")
     connect.add_argument("--db", default=None, help="its folder holds the private token cache")
+
+    import_likes_p = subparsers.add_parser(
+        "import-likes",
+        help="import liked YouTube music (plus optional --playlist IDs) into catalog.json and enrich BPM/energy",
+    )
+    import_likes_p.add_argument(
+        "--playlist",
+        action="append",
+        default=[],
+        metavar="PLAYLIST_ID",
+        help="existing YouTube playlist ID or URL to include (repeatable)",
+    )
+    import_likes_p.add_argument(
+        "--output",
+        default=None,
+        help="catalog JSON path (default: $PULSEMIX_CATALOG or ~/.local/share/pulsemix/catalog.json)",
+    )
+    import_likes_p.add_argument(
+        "--no-enrich",
+        action="store_true",
+        help="skip ReccoBeats/Deezer BPM and energy lookup",
+    )
+    import_likes_p.add_argument(
+        "--if-connected",
+        action="store_true",
+        help="exit 0 when YouTube is not connected yet (used by systemd timer)",
+    )
+    import_likes_p.add_argument("--db", default=None)
+    import_likes_p.add_argument("--json", action="store_true")
 
     mcp = subparsers.add_parser("mcp", help="run the stdio MCP server exposing the 'playlist' tool")
     mcp.add_argument("--db", default=None)
@@ -1220,10 +1354,20 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     raw_argv = list(sys.argv[1:] if argv is None else argv)
     args = _parser().parse_args(_expand_shorthand(raw_argv))
     env = runtime_env()
-    db_path = Path(args.db) if getattr(args, "db", None) else default_db(env)
+    if getattr(args, "db", None):
+        db_path = Path(args.db)
+    elif args.command in ("connect", "import-likes") and not env.get("PULSEMIX_HOME"):
+        db_path = Path.home() / ".local" / "share" / "pulsemix" / "playlist.sqlite"
+    else:
+        db_path = default_db(env)
     try:
         if args.command == "build":
-            tracks = load_tracks(Path(args.fixtures))
+            build_fixtures = resolve_catalog(
+                env,
+                home=db_path.parent,
+                fixtures=Path(args.fixtures) if args.fixtures else None,
+            )
+            tracks = load_tracks(build_fixtures)
             target_db = Path(args.db) if args.db is not None else (
                 None if args.db == "" else db_path
             )
@@ -1245,6 +1389,26 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             import mcp_server
 
             return mcp_server.serve_stdio(db_path_override=Path(args.db) if args.db else None)
+
+        if args.command == "import-likes":
+            import catalog
+            import connectors
+            import publisher
+
+            try:
+                report = catalog.import_likes(
+                    db_path=db_path,
+                    env=env,
+                    playlists=args.playlist,
+                    catalog_path=Path(args.output) if args.output else None,
+                    enrich=not args.no_enrich,
+                    if_connected=args.if_connected,
+                )
+            except (publisher.PublishError, connectors.ConnectorError) as exc:
+                print("error: %s" % exc, file=sys.stderr)
+                return 2
+            catalog.print_import(report, args.json)
+            return 0
 
         # Imported here: mix.py imports this module for the database helpers.
         import mix
@@ -1272,10 +1436,16 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
         if args.command == "connect":
             if args.service == "youtube":
-                return mix.connect_youtube(env, db_path.parent, args.code)
+                return mix.connect_youtube(
+                    env, db_path.parent, args.code, db_path=db_path, playlists=args.playlist
+                )
             return mix.connect_oura(env, db_path.parent, args.code)
 
-        fixtures_path = Path(args.fixtures or env.get("PULSEMIX_CATALOG") or DEFAULT_FIXTURES)
+        fixtures_path = resolve_catalog(
+            env,
+            home=db_path.parent,
+            fixtures=Path(args.fixtures) if args.fixtures else None,
+        )
         report = status_report(db_path, fixtures_path)
         _print_status(report, args.json)
         return 0

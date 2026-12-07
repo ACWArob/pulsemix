@@ -127,12 +127,14 @@ if tasks_dir.is_dir():
 PY
 
 cp "$REPO_DIR/deploy/systemd/pulsemix-run@.service" "$UNITS_DIR/"
+cp "$REPO_DIR/deploy/systemd/pulsemix-import-likes.service" "$UNITS_DIR/"
+cp "$REPO_DIR/deploy/systemd/pulsemix-import-likes.timer" "$UNITS_DIR/"
 for slot in morning pre-workout evening; do
   cp "$REPO_DIR/deploy/systemd/pulsemix-$slot.timer" "$UNITS_DIR/"
 done
 
 systemctl --user daemon-reload
-for slot in morning pre-workout evening; do
-  systemctl --user enable --now "pulsemix-$slot.timer"
+for timer in morning pre-workout evening import-likes; do
+  systemctl --user enable --now "pulsemix-$timer.timer"
 done
 systemctl --user list-timers 'pulsemix-*' --no-pager

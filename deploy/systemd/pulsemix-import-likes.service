@@ -1,0 +1,11 @@
+[Unit]
+Description=PulseMix refresh liked-music catalog
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=%h/pulsemix
+EnvironmentFile=-%h/.config/pulsemix/env
+Environment=PULSEMIX_HOME=%h/.local/share/pulsemix
+ExecStart=/usr/bin/python3 %h/pulsemix/playlist.py import-likes --if-connected

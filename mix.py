@@ -12,7 +12,7 @@ import json
 import secrets
 from datetime import date
 from pathlib import Path
-from typing import Dict, Iterator, List, Mapping, Optional, Tuple
+from typing import Dict, Iterator, List, Mapping, Optional, Sequence, Tuple
 
 import connectors
 import playlist as pl
@@ -97,12 +97,19 @@ def run_mix(
     today = today or date.today()
     db_path = Path(db_path)
     home = db_path.parent
-    fixtures = Path(fixtures or env.get("PULSEMIX_CATALOG") or pl.DEFAULT_FIXTURES)
+    catalog_path = pl.resolve_catalog(env, home=home, fixtures=fixtures)
 
     state, notes = connectors.read_body_state(today, env, home, transport)
+    tracks = pl.load_tracks(catalog_path)
+    if fixtures is None and catalog_path != pl.DEFAULT_FIXTURES and len(tracks) < pl.MIN_LINKS:
+        notes.append(
+            "catalog has %d track(s) (need at least %d); using fixture tracks"
+            % (len(tracks), pl.MIN_LINKS)
+        )
+        tracks = pl.load_tracks(pl.DEFAULT_FIXTURES)
     adjustment = connectors.adjust_for(state, today)
     result = pl.build_playlist(
-        pl.load_tracks(fixtures),
+        tracks,
         mode,
         hard=hard,
         count=count,
@@ -257,7 +264,21 @@ def doctor_lines(
     def present(name: str) -> str:
         return "set" if env.get(name) else "missing"
 
-    catalog = env.get("PULSEMIX_CATALOG") or str(pl.DEFAULT_FIXTURES)
+    target_catalog = pl.default_catalog(env, home=home)
+    active_catalog = pl.resolve_catalog(env, home=home)
+    if target_catalog.exists():
+        try:
+            track_count = len(pl.load_tracks(target_catalog))
+            catalog_status = "present, %d tracks" % track_count
+        except (OSError, ValueError):
+            catalog_status = "present, invalid JSON"
+        catalog_display = str(target_catalog)
+    elif active_catalog == pl.DEFAULT_FIXTURES:
+        catalog_display = str(target_catalog)
+        catalog_status = "not imported yet; using fixture"
+    else:
+        catalog_display = str(active_catalog)
+        catalog_status = "missing"
     quota = pl.quota_used(db_path)
     oura_cache = (home / "oura_token.json").exists()
     google_cache = publisher.google_token_cache(home).exists()
@@ -282,7 +303,7 @@ def doctor_lines(
 
     return [
         "database: %s (%s)" % (db_path, "present" if db_path.exists() else "created on first run"),
-        "catalog: %s (%s)" % (catalog, "present" if Path(catalog).exists() else "missing"),
+        "catalog: %s (%s)" % (catalog_display, catalog_status),
         "youtube: client file %s, token %s, quota today %d of %d"
         % (
             present("GOOGLE_OAUTH_CLIENT_FILE"),
@@ -338,7 +359,12 @@ def connect_youtube(
     home: Path,
     code: Optional[str],
     transport: connectors.Transport = connectors.urllib_transport,
+    *,
+    db_path: Optional[Path] = None,
+    playlists: Sequence[str] = (),
 ) -> int:
+    import catalog
+
     client_path = env.get("GOOGLE_OAUTH_CLIENT_FILE") or ""
     if not client_path:
         default_client = Path.home() / ".config" / "pulsemix" / "google_client.json"
@@ -369,4 +395,17 @@ def connect_youtube(
         "YouTube connected. Refresh token cached in %s (mode 600)."
         % publisher.google_token_cache(home)
     )
+    target_db = Path(db_path) if db_path is not None else (Path(home) / "playlist.sqlite")
+    connect_env = dict(env)
+    connect_env.setdefault("GOOGLE_OAUTH_CLIENT_FILE", client_path)
+    try:
+        report = catalog.import_likes(
+            db_path=target_db,
+            env=connect_env,
+            playlists=playlists,
+            transport=transport,
+        )
+        catalog.print_import(report, as_json=False)
+    except (publisher.PublishError, connectors.ConnectorError, ValueError, OSError) as exc:
+        print("warning: initial catalog import failed (%s); rerun 'playlist import-likes'" % exc)
     return 0
