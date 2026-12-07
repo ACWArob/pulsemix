@@ -49,18 +49,19 @@ Until `PULSEMIX_CATALOG` is set, runs use `fixtures/tracks.json`.
 
 1. Sign in to Garmin Connect Web and open **Personal API Key** settings directly:
    <https://connect.garmin.com/app/settings/personalApiToken>
-2. Click **Create Key**, read and accept the terms, pick an expiration period (up to **1 year**; Garmin emails a reminder a week before expiry), and click **Create**.
+2. Click **Create Key** and pick an expiration of 30 days, 90 days, 180 days, or 1 year, then click **Create**.
 3. Copy the key immediately (Garmin shows it only once) and click **Done**.
 4. On the server, add it to `~/.config/pulsemix/env`:
    ```sh
    GARMIN_PERSONAL_KEY=paste_your_personal_api_key_here
    ```
+   Deleting the key in Garmin Connect also revokes its access tokens. When it expires, create a new key and replace this value.
 
 PulseMix exchanges this key at `https://personal.connectapi.garmin.com/personalapitoken-service/personal-api/personal-api-key/token` for a 24-hour bearer JWT (cached mode `600` in `~/.local/share/pulsemix/garmin_token.json`) and reads daily sleep, nightly HRV vs. your weekly baseline, Body Battery, resting heart rate, and stress.
 
 ## 3. Oura OAuth app (API v2)
 
-Requires the Oura account with your active membership (Personal Access Tokens were retired in December 2025).
+Requires an active Oura membership. Oura's personal access tokens are deprecated, so PulseMix uses this OAuth app instead.
 
 1. Open <https://cloud.ouraring.com/oauth/applications>, sign in, and click **Create New Application**.
 2. Set:
@@ -93,7 +94,7 @@ Publishes private playlists (`PulseMix - morning`, `PulseMix - gym`, `PulseMix -
 3. Open **Google Auth Platform** (or **APIs & Services -> OAuth consent screen**):
    - Fill in app name (`PulseMix`) and your email for support/developer contact, with **Audience** set to **External**.
    - Under **Audience -> Publishing status**, click **Publish app** so status becomes **In production**.
-     *(Important: leaving an External app in **Testing** makes Google expire refresh tokens every 7 days. Personal single-user apps do not need Google brand verification; you will simply click **Advanced -> Go to PulseMix (unsafe)** once during step 6.)*
+     *(Important: leaving an External app in **Testing** makes Google expire refresh tokens every 7 days. Google shows an unverified-app warning for the YouTube scope, which is expected for a single-user app; click **Advanced -> Go to PulseMix (unsafe)** during step 6.)*
 4. Open **Clients -> Create client**:
    - **Application type**: **Desktop app**
    - **Name**: `PulseMix CLI`
