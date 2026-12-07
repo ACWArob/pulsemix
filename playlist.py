@@ -18,12 +18,70 @@ from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
 ROOT = Path(__file__).resolve().parent
 DEFAULT_FIXTURES = ROOT / "fixtures" / "tracks.json"
 DEFAULT_HOME = Path(os.environ.get("PULSEMIX_HOME") or (ROOT / "local"))
 DEFAULT_DB = DEFAULT_HOME / "playlist.sqlite"
+
+
+def parse_env_file(path: Path) -> Dict[str, str]:
+    """Read KEY=VALUE pairs from a private env file without touching os.environ."""
+    path = Path(path)
+    if not path.exists():
+        return {}
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return {}
+    parsed: Dict[str, str] = {}
+    for raw in lines:
+        line = raw.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        if line.startswith("export "):
+            line = line[len("export "):].strip()
+        key, value = line.split("=", 1)
+        key = key.strip()
+        value = value.strip()
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in ("'", '"'):
+            value = value[1:-1]
+        if key:
+            parsed[key] = value
+    return parsed
+
+
+def runtime_env(home_dir: Optional[Path] = None) -> Dict[str, str]:
+    base_home = Path(home_dir) if home_dir is not None else Path.home()
+    env_file = Path(
+        os.environ.get("PULSEMIX_ENV_FILE") or (base_home / ".config" / "pulsemix" / "env")
+    )
+    merged = parse_env_file(env_file)
+    for key, value in os.environ.items():
+        if value != "" or key not in merged:
+            merged[key] = value
+    if not merged.get("GOOGLE_OAUTH_CLIENT_FILE"):
+        default_google = base_home / ".config" / "pulsemix" / "google_client.json"
+        if default_google.exists():
+            merged["GOOGLE_OAUTH_CLIENT_FILE"] = str(default_google)
+    return merged
+
+
+def default_home(env: Optional[Mapping[str, str]] = None, home_dir: Optional[Path] = None) -> Path:
+    active = env if env is not None else os.environ
+    if active.get("PULSEMIX_HOME"):
+        return Path(active["PULSEMIX_HOME"]).expanduser()
+    base_home = Path(home_dir) if home_dir is not None else Path.home()
+    server_share = base_home / ".local" / "share" / "pulsemix"
+    server_env = base_home / ".config" / "pulsemix" / "env"
+    if server_share.exists() or server_env.exists():
+        return server_share
+    return ROOT / "local"
+
+
+def default_db(env: Optional[Mapping[str, str]] = None, home_dir: Optional[Path] = None) -> Path:
+    return default_home(env, home_dir=home_dir) / "playlist.sqlite"
 
 TRACK_ID_RE = r"^[A-Za-z0-9_-]{11}$"
 TRACK_ID_PATTERN = re.compile(TRACK_ID_RE)
@@ -84,6 +142,31 @@ MODES = {
     "wind-down": Mode("wind-down", 60, 90, 0.0, 0.30, 0.08),
 }
 HARD_GYM = Mode("gym", 140, 175, 0.90, 1.0, 0.0)
+MODE_ALIASES = {
+    "morning": "morning",
+    "gym": "gym",
+    "drive": "drive",
+    "study": "study",
+    "wind-down": "wind-down",
+    "wind down": "wind-down",
+    "wind_down": "wind-down",
+    "winddown": "wind-down",
+}
+
+
+def normalize_mode(mode: str) -> str:
+    cleaned = " ".join(str(mode).strip().lower().split())
+    canonical = MODE_ALIASES.get(cleaned)
+    if canonical is None:
+        raise ValueError("unknown mode %r (choose %s)" % (mode, ", ".join(MODES)))
+    return canonical
+
+
+def parse_mode_intent(mode: str, hard: bool = False) -> Tuple[str, bool]:
+    cleaned = " ".join(str(mode).strip().lower().split())
+    if cleaned in ("hard gym", "gym hard", "hard-gym"):
+        return "gym", True
+    return normalize_mode(mode), hard
 
 
 @dataclass(frozen=True)
@@ -169,8 +252,7 @@ def shift_band(band: Mode, bpm_delta: float, energy_delta: float) -> Mode:
 
 
 def mode_band(mode: str, hard: bool = False) -> Mode:
-    if mode not in MODES:
-        raise ValueError("unknown mode %r (choose %s)" % (mode, ", ".join(MODES)))
+    mode = normalize_mode(mode)
     if hard:
         if mode != "gym":
             raise ValueError("--hard is only supported with --mode gym")
@@ -364,6 +446,7 @@ def rank_tracks(
 ) -> BuildResult:
     if count < MIN_LINKS or count > MAX_LINKS:
         raise ValueError("count must be between %d and %d" % (MIN_LINKS, MAX_LINKS))
+    mode = normalize_mode(mode)
     band = shift_band(mode_band(mode, hard), bpm_delta, energy_delta)
     baseline, resolved = resolve_features(tracks)
 
@@ -479,6 +562,8 @@ def _now() -> str:
 def _open_db(db_path: Path) -> sqlite3.Connection:
     path = Path(db_path)
     path.parent.mkdir(parents=True, exist_ok=True)
+    if not path.exists():
+        os.close(os.open(str(path), os.O_RDWR | os.O_CREAT, 0o600))
     conn = sqlite3.connect(str(path), timeout=5.0)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA busy_timeout = 5000")
@@ -609,8 +694,7 @@ def build_playlist(
 def record_feedback(db_path: Path, track_id: str, mode: str, verdict: str) -> str:
     if not TRACK_ID_PATTERN.fullmatch(track_id):
         raise ValueError("invalid track id %r" % track_id)
-    if mode not in MODES:
-        raise ValueError("unknown mode %r (choose %s)" % (mode, ", ".join(MODES)))
+    mode = normalize_mode(mode)
     if verdict not in VERDICTS:
         raise ValueError("verdict must be one of: %s" % ", ".join(VERDICTS))
 
@@ -1005,8 +1089,7 @@ def _parse_day(value: Optional[str]):
         raise ValueError("--today must be YYYY-MM-DD")
 
 
-def _feedback_command(args: argparse.Namespace) -> int:
-    db_path = Path(args.db)
+def _feedback_command(args: argparse.Namespace, db_path: Path) -> int:
     key = "feedback:" + args.message_id if args.message_id else None
     if key and message_seen(db_path, key):
         outcome = "duplicate"
@@ -1028,86 +1111,144 @@ def _feedback_command(args: argparse.Namespace) -> int:
     return 0
 
 
+def _mode_arg(value: str) -> str:
+    try:
+        return normalize_mode(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(str(exc))
+
+
+SUBCOMMANDS = {"build", "feedback", "status", "run", "doctor", "connect", "mcp"}
+
+
+def _expand_shorthand(argv: Sequence[str]) -> List[str]:
+    """Allow `playlist gym`, `playlist 'wind down'`, `playlist wind down`, `playlist hard gym`."""
+    tokens = list(argv)
+    if not tokens or tokens[0].startswith("-") or tokens[0] in SUBCOMMANDS:
+        return tokens
+    if len(tokens) >= 2 and not tokens[1].startswith("-"):
+        two_word = "%s %s" % (tokens[0], tokens[1])
+        try:
+            mode, hard = parse_mode_intent(two_word)
+            rest = tokens[2:]
+            out = ["run", "--mode", mode]
+            if hard and "--hard" not in rest:
+                out.append("--hard")
+            if "--no-publish" in rest:
+                rest = [item for item in rest if item != "--no-publish"]
+            elif "--publish" not in rest:
+                out.append("--publish")
+            return out + rest
+        except ValueError:
+            pass
+    try:
+        mode, hard = parse_mode_intent(tokens[0])
+    except ValueError:
+        return tokens
+    rest = tokens[1:]
+    out = ["run", "--mode", mode]
+    if hard and "--hard" not in rest:
+        out.append("--hard")
+    if "--no-publish" in rest:
+        rest = [item for item in rest if item != "--no-publish"]
+    elif "--publish" not in rest:
+        out.append("--publish")
+    return out + rest
+
+
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Fixture-only body playlist MVP (no network, no accounts)."
+        prog="playlist",
+        description="PulseMix body playlist CLI and MCP server.",
     )
     subparsers = parser.add_subparsers(dest="command", required=True)
 
     build = subparsers.add_parser("build", help="rank tracks into a direct-link playlist and save the run")
-    build.add_argument("--mode", required=True, choices=tuple(MODES))
+    build.add_argument("--mode", required=True, type=_mode_arg)
     build.add_argument("--hard", action="store_true", help="gym only: raise the target band")
     build.add_argument("--liked", action="append", default=[], metavar="TRACK_ID",
                        help="liked seed track (repeatable)")
     build.add_argument("--count", type=int, default=DEFAULT_COUNT,
                        help="links to include (%d-%d, default %d)" % (MIN_LINKS, MAX_LINKS, DEFAULT_COUNT))
     build.add_argument("--fixtures", default=str(DEFAULT_FIXTURES))
-    build.add_argument("--db", default=str(DEFAULT_DB))
+    build.add_argument("--db", default=None)
     build.add_argument("--json", action="store_true")
 
     feedback = subparsers.add_parser("feedback", help="save a verdict for a track, a run position, or a whole run")
     feedback.add_argument("track_id", nargs="?", help="track id, with --mode")
-    feedback.add_argument("--mode", choices=tuple(MODES))
+    feedback.add_argument("--mode", type=_mode_arg)
     feedback.add_argument("--run", metavar="RUN", help="run id or 'last': with --position, a track; otherwise a playlist thumb")
     feedback.add_argument("--position", type=int)
     feedback.add_argument("--verdict", required=True, choices=VERDICTS)
     feedback.add_argument("--message-id", help="chat message id; a repeat delivery is ignored")
-    feedback.add_argument("--db", default=str(DEFAULT_DB))
+    feedback.add_argument("--db", default=None)
     feedback.add_argument("--json", action="store_true")
 
     status = subparsers.add_parser("status", help="print fixture, baseline, run, and feedback state")
-    status.add_argument("--fixtures", default=str(DEFAULT_FIXTURES))
-    status.add_argument("--db", default=str(DEFAULT_DB))
+    status.add_argument("--fixtures", default=None)
+    status.add_argument("--db", default=None)
     status.add_argument("--json", action="store_true")
 
     run = subparsers.add_parser("run", help="build a mix from body state, optionally publish and notify")
     group = run.add_mutually_exclusive_group(required=True)
     group.add_argument("--slot", choices=("morning", "pre-workout", "evening"),
                        help="scheduled slot; sets the mode and its playlist")
-    group.add_argument("--mode", choices=tuple(MODES), help="on-demand mode")
+    group.add_argument("--mode", type=_mode_arg, help="on-demand mode ('gym', 'drive', 'study', 'wind down', 'morning')")
     run.add_argument("--hard", action="store_true", help="gym only: raise the target band")
     run.add_argument("--publish", action="store_true", help="write a private YouTube playlist")
     run.add_argument("--notify", action="store_true", help="send the result to the Telegram chat")
     run.add_argument("--count", type=int, default=DEFAULT_COUNT)
     run.add_argument("--today", help="YYYY-MM-DD, for replaying a day")
     run.add_argument("--fixtures", help="track catalog (default: $PULSEMIX_CATALOG, else the demo fixture)")
-    run.add_argument("--db", default=str(DEFAULT_DB))
+    run.add_argument("--db", default=None)
     run.add_argument("--json", action="store_true")
 
     doctor = subparsers.add_parser("doctor", help="show which connectors are configured (no secret values)")
-    doctor.add_argument("--db", default=str(DEFAULT_DB))
+    doctor.add_argument("--db", default=None)
 
-    connect = subparsers.add_parser("connect", help="connect Oura (prints the URL, or exchanges --code)")
-    connect.add_argument("service", choices=("oura",))
-    connect.add_argument("--code", help="authorization code from the redirect URL")
-    connect.add_argument("--db", default=str(DEFAULT_DB), help="its folder holds the Oura token cache")
+    connect = subparsers.add_parser("connect", help="connect Oura or YouTube (prints URL, or exchanges --code)")
+    connect.add_argument("service", choices=("oura", "youtube"))
+    connect.add_argument("--code", help="authorization code or full redirect URL")
+    connect.add_argument("--db", default=None, help="its folder holds the private token cache")
+
+    mcp = subparsers.add_parser("mcp", help="run the stdio MCP server exposing the 'playlist' tool")
+    mcp.add_argument("--db", default=None)
     return parser
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
-    args = _parser().parse_args(argv)
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    args = _parser().parse_args(_expand_shorthand(raw_argv))
+    env = runtime_env()
+    db_path = Path(args.db) if getattr(args, "db", None) else default_db(env)
     try:
         if args.command == "build":
             tracks = load_tracks(Path(args.fixtures))
-            db_path = Path(args.db) if args.db else None
+            target_db = Path(args.db) if args.db is not None else (
+                None if args.db == "" else db_path
+            )
             result = build_playlist(
                 tracks,
                 args.mode,
                 hard=args.hard,
                 liked_ids=args.liked,
                 count=args.count,
-                db_path=db_path,
+                db_path=target_db,
             )
-            _print_build(result, db_path, args.json)
+            _print_build(result, target_db, args.json)
             return 0
 
         if args.command == "feedback":
-            return _feedback_command(args)
+            return _feedback_command(args, db_path)
+
+        if args.command == "mcp":
+            import mcp_server
+
+            return mcp_server.serve_stdio(db_path_override=Path(args.db) if args.db else None)
 
         # Imported here: mix.py imports this module for the database helpers.
         import mix
 
-        db_path = Path(args.db)
         if args.command == "run":
             report = mix.run_mix(
                 db_path=db_path,
@@ -1119,20 +1260,23 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 notify=args.notify,
                 count=args.count,
                 today=_parse_day(args.today),
-                env=dict(os.environ),
+                env=env,
             )
             mix.print_run(report, args.json)
             return 0
 
         if args.command == "doctor":
-            for line in mix.doctor_lines(dict(os.environ), db_path):
+            for line in mix.doctor_lines(env, db_path):
                 print(line)
             return 0
 
         if args.command == "connect":
-            return mix.connect_oura(dict(os.environ), db_path.parent, args.code)
+            if args.service == "youtube":
+                return mix.connect_youtube(env, db_path.parent, args.code)
+            return mix.connect_oura(env, db_path.parent, args.code)
 
-        report = status_report(db_path, Path(args.fixtures))
+        fixtures_path = Path(args.fixtures or env.get("PULSEMIX_CATALOG") or DEFAULT_FIXTURES)
+        report = status_report(db_path, fixtures_path)
         _print_status(report, args.json)
         return 0
     except (ValueError, OSError) as exc:

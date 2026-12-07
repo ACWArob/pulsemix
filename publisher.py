@@ -5,13 +5,21 @@ the caller decides what to do with a failure (direct links are always available)
 Every call is checked against a daily quota budget before it is sent.
 """
 
+import base64
+import hashlib
 import json
+import os
+import secrets
 import urllib.parse
-from typing import Callable, Dict, List, Mapping, Optional, Sequence
+from pathlib import Path
+from typing import Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
-from connectors import ConnectorError, Transport, urllib_transport
+from connectors import ConnectorError, Transport, extract_auth_code, urllib_transport
 
+GOOGLE_AUTH_URL = "https://accounts.google.com/o/oauth2/v2/auth"
 GOOGLE_TOKEN_URL = "https://oauth2.googleapis.com/token"
+YOUTUBE_SCOPE = "https://www.googleapis.com/auth/youtube"
+DEFAULT_GOOGLE_REDIRECT = "http://127.0.0.1:8788/callback"
 YOUTUBE_API = "https://www.googleapis.com/youtube/v3"
 DAILY_QUOTA = 10000
 QUOTA_BUDGET = 8000  # keep headroom under the 10,000-unit default for other calls
@@ -30,6 +38,108 @@ class QuotaExceeded(PublishError):
     pass
 
 
+def _write_private_json(path: Path, payload: Mapping[str, object]) -> None:
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as handle:
+        json.dump(dict(payload), handle)
+
+
+def google_token_cache(home: Path) -> Path:
+    return Path(home) / "google_token.json"
+
+
+def _google_pkce_cache(home: Path) -> Path:
+    return Path(home) / "google_pkce.json"
+
+
+def cached_google_refresh_token(home: Path) -> Optional[str]:
+    path = google_token_cache(home)
+    if not path.exists():
+        return None
+    try:
+        token = json.loads(path.read_text(encoding="utf-8")).get("refresh_token")
+    except (OSError, ValueError):
+        return None
+    return token if isinstance(token, str) and token else None
+
+
+def google_authorize_url(
+    home: Path,
+    client: Mapping[str, str],
+    redirect_uri: str = DEFAULT_GOOGLE_REDIRECT,
+) -> str:
+    verifier = secrets.token_urlsafe(48)
+    digest = hashlib.sha256(verifier.encode("ascii")).digest()
+    challenge = base64.urlsafe_b64encode(digest).rstrip(b"=").decode("ascii")
+    state = secrets.token_urlsafe(16)
+    _write_private_json(
+        _google_pkce_cache(home),
+        {"code_verifier": verifier, "redirect_uri": redirect_uri, "state": state},
+    )
+    query = urllib.parse.urlencode(
+        {
+            "client_id": client["client_id"],
+            "redirect_uri": redirect_uri,
+            "response_type": "code",
+            "scope": YOUTUBE_SCOPE,
+            "access_type": "offline",
+            "prompt": "consent",
+            "code_challenge": challenge,
+            "code_challenge_method": "S256",
+            "state": state,
+        }
+    )
+    return GOOGLE_AUTH_URL + "?" + query
+
+
+def google_exchange_code(
+    home: Path,
+    client: Mapping[str, str],
+    code: str,
+    redirect_uri: Optional[str] = None,
+    transport: Transport = urllib_transport,
+) -> None:
+    clean_code = extract_auth_code(code)
+    pkce_path = _google_pkce_cache(home)
+    verifier = None
+    saved_redirect = None
+    if pkce_path.exists():
+        try:
+            saved = json.loads(pkce_path.read_text(encoding="utf-8"))
+            verifier = saved.get("code_verifier")
+            saved_redirect = saved.get("redirect_uri")
+        except (OSError, ValueError):
+            pass
+    params = {
+        "grant_type": "authorization_code",
+        "code": clean_code,
+        "client_id": client["client_id"],
+        "client_secret": client["client_secret"],
+        "redirect_uri": redirect_uri or saved_redirect or DEFAULT_GOOGLE_REDIRECT,
+    }
+    if isinstance(verifier, str) and verifier:
+        params["code_verifier"] = verifier
+    status, payload = transport(
+        "POST",
+        GOOGLE_TOKEN_URL,
+        {"Content-Type": "application/x-www-form-urlencoded"},
+        urllib.parse.urlencode(params).encode("utf-8"),
+    )
+    if status != 200 or not isinstance(payload, dict) or not payload.get("refresh_token"):
+        error = payload.get("error") if isinstance(payload, dict) else None
+        raise PublishError(
+            "YouTube code exchange failed (HTTP %s%s)"
+            % (status, ", " + str(error) if error else "")
+        )
+    _write_private_json(google_token_cache(home), {"refresh_token": str(payload["refresh_token"])})
+    try:
+        pkce_path.unlink()
+    except OSError:
+        pass
+
+
 def load_client(path: str) -> Mapping[str, str]:
     try:
         with open(path, encoding="utf-8") as handle:
@@ -40,6 +150,14 @@ def load_client(path: str) -> Mapping[str, str]:
     if not section.get("client_id") or not section.get("client_secret"):
         raise PublishError("Google OAuth client file lacks client_id or client_secret")
     return {"client_id": section["client_id"], "client_secret": section["client_secret"]}
+
+
+def resolve_youtube_credentials(
+    env: Mapping[str, str], home: Path
+) -> Tuple[Optional[str], Optional[str]]:
+    client_file = env.get("GOOGLE_OAUTH_CLIENT_FILE") or None
+    refresh = cached_google_refresh_token(home) or env.get("GOOGLE_REFRESH_TOKEN") or None
+    return client_file, refresh
 
 
 def access_token(
@@ -137,7 +255,11 @@ def publish_playlist(
     if creating:
         spend(UNITS["create"])
         created = _api(
-            transport, token, "POST", "playlists", {"part": "snippet,status"},
+            transport,
+            token,
+            "POST",
+            "playlists",
+            {"part": "snippet,status"},
             {
                 "snippet": {"title": title, "description": description},
                 "status": {"privacyStatus": "private"},
@@ -156,13 +278,20 @@ def publish_playlist(
         spend(UNITS["insert"])
         try:
             _api(
-                transport, token, "POST", "playlistItems", {"part": "snippet"},
-                {"snippet": {"playlistId": playlist_id,
-                             "resourceId": {"kind": "youtube#video", "videoId": video_id}}},
+                transport,
+                token,
+                "POST",
+                "playlistItems",
+                {"part": "snippet"},
+                {
+                    "snippet": {
+                        "playlistId": playlist_id,
+                        "resourceId": {"kind": "youtube#video", "videoId": video_id},
+                    }
+                },
             )
             added.append(video_id)
         except PublishError as exc:
-            # A missing or unplayable video is skipped; quota and auth errors abort the publish.
             if "HTTP 404" in str(exc) or "HTTP 400" in str(exc):
                 skipped.append(video_id)
             else:
@@ -186,8 +315,10 @@ def notify_telegram(
         {"chat_id": chat_id, "text": text, "disable_web_page_preview": "true"}
     ).encode("utf-8")
     status, _ = transport(
-        "POST", "https://api.telegram.org/bot%s/sendMessage" % token,
-        {"Content-Type": "application/x-www-form-urlencoded"}, body,
+        "POST",
+        "https://api.telegram.org/bot%s/sendMessage" % token,
+        {"Content-Type": "application/x-www-form-urlencoded"},
+        body,
     )
     if status != 200:
         raise ConnectorError("Telegram sendMessage returned HTTP %s" % status)

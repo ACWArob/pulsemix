@@ -1,37 +1,32 @@
 ---
 name: pulsemix
-description: Build and publish PulseMix body playlists (morning, gym, drive, study, wind-down) and record thumbs or track corrections on the last mix. Use when Adam asks for a playlist or mix, names one of those modes, or replies 👍 / 👎 or "skip track N" to a mix.
+description: Build and publish PulseMix body playlists ('gym', 'hard gym', 'drive', 'study', 'wind down', 'morning') and record 👍/👎 or 'skip track N' feedback on the last mix. Use whenever Adam asks for a playlist/mix, sends one of those mode names (e.g. from @katroibot), or replies 👍, 👎, or 'skip track N'.
 ---
 
 # PulseMix
 
-Run every command from `~/pulsemix` with the private environment loaded:
-
-```sh
-cd ~/pulsemix && set -a && . ~/.config/pulsemix/env && set +a
-```
+Prefer the `playlist` MCP tool when available (`mcp__playlist__playlist`), or run the `playlist` CLI (`~/.local/bin/playlist`), which automatically loads `~/.config/pulsemix/env` and writes to `~/.local/share/pulsemix/playlist.sqlite`.
 
 ## Intents
 
-| Adam says | Run |
-|---|---|
-| "gym", "drive", "study", "wind-down", "morning" | `python3 playlist.py run --mode <mode> --publish --json` |
-| "hard gym" | `python3 playlist.py run --mode gym --hard --publish --json` (gym only) |
-| 👍 / "like" on a mix | `python3 playlist.py feedback --run last --verdict like --message-id <telegram message id>` |
-| 👎 / "dislike" on a mix | `... feedback --run last --verdict dislike --message-id <id>` |
-| "skip track N" | `... feedback --run last --position N --verdict skip --message-id <id>` |
-| "is PulseMix set up" | `python3 playlist.py doctor` |
+| Adam says | MCP `playlist` arguments | CLI fallback |
+|---|---|---|
+| `"gym"`, `"drive"`, `"study"`, `"wind down"`, `"morning"` | `{"mode": "<mode>"}` | `playlist "<mode>" --json` |
+| `"hard gym"` | `{"mode": "gym", "hard": true}` | `playlist hard gym --json` |
+| `"👍"` / `"like"` on a mix | `{"verdict": "like", "message_id": "<id>"}` | `playlist feedback --run last --verdict like` |
+| `"👎"` / `"dislike"` on a mix | `{"verdict": "dislike", "message_id": "<id>"}` | `playlist feedback --run last --verdict dislike` |
+| `"skip track N"` | `{"verdict": "skip", "position": N, "message_id": "<id>"}` | `playlist feedback --run last --position N --verdict skip` |
+| `"is PulseMix set up"` / status | `{"action": "doctor"}` | `playlist doctor` |
 
-Use `--message-id` whenever the request came from Telegram, so a repeat delivery is ignored.
+Pass `message_id` when a Telegram message ID is known so retries are deduplicated.
 
 ## Replying
 
-- On success, reply in the same chat with the playlist link (`publish.url`) and the track titles in order.
-- If `publish.status` is `failed` or `not connected`, send the direct links from `tracks[].url` and one line saying what is not connected. Do not retry the publish in a loop.
-- Feedback replies: one line, for example "Noted: track 3 skipped for gym."
+- When `publish.status` is `published` (or `already published`), reply with the playlist URL (`publish.url`), the coarse recovery line (`adjustment`), and the ordered track list.
+- When `publish.status` is `not connected` or `failed`, reply with the direct track links (`tracks[].url`) and one short line noting what is not connected yet. Never retry publishing in a loop.
+- For feedback, reply in one short line (e.g. `"Noted: skipped track 3 for gym."`).
 
 ## Never
 
-- Do not pass `--notify` from chat. Scheduled runs notify; chat replies in the thread.
-- Do not print, paste or summarize the env file, tokens, or body readings (sleep, HRV, readiness). Say only "recovery is normal" or "recovery is low", which the JSON `adjustment` gives.
-- Do not change ranking, the catalog, or the schedule from chat. Those are edited in the repo and reviewed by Adam.
+- Never pass `--notify` from a chat thread (kotrai sends your thread reply back to `@katroibot` automatically; `--notify` is only for systemd timers).
+- Never read, print, or summarize `~/.config/pulsemix/env`, tokens, or raw wearable numbers (HRV, sleep hours, heart rate, readiness). Report only the coarse recovery summary returned by `playlist`.

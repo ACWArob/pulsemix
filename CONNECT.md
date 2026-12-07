@@ -1,69 +1,143 @@
-# Account setup
+# Connect your accounts
 
-PulseMix never stores your passwords. Each service below is connected by you, on the server, and its
-secret goes into a private file that only the service user can read. Run `python3 playlist.py doctor`
-after each step to see what is set. It prints names and states, never values.
+PulseMix runs on bundled synthetic fixtures until you connect your own accounts on the server.
+Never paste keys, OAuth secrets, or refresh tokens into chat or commit them to git.
+Every secret lives in untracked mode-`600` files owned by `kotrai` on the Linux server.
 
-Run these on the server as the `kotrai` user, from `~/pulsemix`.
+Run the server commands below over SSH as the `kotrai` service user on your Linux host.
+`playlist` is installed on `$PATH` (`~/.local/bin/playlist`); run `playlist doctor` after each step to check status without printing secret values.
 
 ## 0. Private environment file
 
-```sh
-mkdir -p ~/.config/pulsemix && chmod 700 ~/.config/pulsemix
-cp ~/pulsemix/.env.example ~/.config/pulsemix/env && chmod 600 ~/.config/pulsemix/env
-```
-
-Fill in the entries below with your editor (`nano ~/.config/pulsemix/env`). Never paste them into chat or commit them.
-
-## 1. Track catalog (your songs)
-
-Create `~/.local/share/pulsemix/catalog.json` in the fixture schema: an array of objects with `id` (the
-11-character YouTube video ID), `artist`, `title`, and optional `bpm`, `energy`, `instrumental`, `familiar`.
-Aim for 50–100 tracks. Add `PULSEMIX_CATALOG=/home/kotrai/.local/share/pulsemix/catalog.json` to the env file.
-
-## 2. Garmin (Personal API)
-
-1. In Garmin Connect Web, open the Personal API Key page and choose **Create Key**. Accept the terms and choose an expiration.
-2. Put the key in the env file as `GARMIN_PERSONAL_KEY=`.
-
-The key is recorded, but Garmin data is not read yet. The live mapping to Garmin's endpoints is not built. Until it is, Garmin fields come from the fixture and every run notes this.
-
-## 3. Oura (OAuth)
-
-1. Sign in to Oura Cloud and create an OAuth application at <https://cloud.ouraring.com/oauth/applications>. Set the redirect URI to `http://localhost:8787/callback`.
-2. In the env file set `OURA_CLIENT_ID=`, `OURA_CLIENT_SECRET=` and `OURA_REDIRECT_URI=http://localhost:8787/callback`.
-3. Run `python3 playlist.py connect oura`. It prints a URL. Open it on your own computer, approve access, and wait for the page to fail to load (nothing listens on port 8787). Copy the `code=` value from the address bar.
-4. Run `python3 playlist.py connect oura --code PASTE_CODE_HERE`. The refresh token is saved to `~/.local/share/pulsemix/oura_token.json` (mode 600). It rotates on use, so you do not repeat this step unless the run reports that Oura authorization expired.
-
-## 4. YouTube (official Data API, private playlists)
-
-1. In Google Cloud Console, create a project, enable **YouTube Data API v3**, and configure the Google Auth Platform for your own account (add yourself as a test user if the audience is external).
-2. Create an **OAuth client ID** of type **Desktop app**, download its JSON, and copy it to `~/.config/pulsemix/google_client.json` (mode 600).
-3. Set `GOOGLE_OAUTH_CLIENT_FILE=/home/kotrai/.config/pulsemix/google_client.json` in the env file.
-4. Authorize once: create a refresh token with the YouTube scope `https://www.googleapis.com/auth/youtube` through Google's OAuth Playground (use your own OAuth client) and set `GOOGLE_REFRESH_TOKEN=` in the env file.
-
-The daily budget is 8,000 units (the default quota is 10,000). Each publish uses about 100 units per track, and the run is refused before any write if the budget would run out.
-
-## 5. Telegram
-
-Use the bot you already operate. Set `TELEGRAM_BOT_TOKEN=`, `TELEGRAM_CHAT_ID=` (your chat with the bot) and `TELEGRAM_SENDER_ID=` (your user ID). Scheduled runs send the playlist link there. Chat requests reply in kotrai's thread, not through this step.
-
-## 6. Install the timers
+`deploy/install.sh` creates `~/.config/pulsemix/env` (`chmod 600`) from `.env.example` if missing:
 
 ```sh
-cd ~/pulsemix && sh deploy/install.sh
+mkdir -p ~/.config/pulsemix ~/.local/share/pulsemix
+chmod 700 ~/.config/pulsemix ~/.local/share/pulsemix
+[ -f ~/.config/pulsemix/env ] || cp ~/pulsemix/.env.example ~/.config/pulsemix/env
+chmod 600 ~/.config/pulsemix/env
+nano ~/.config/pulsemix/env
 ```
 
-Timers: 08:00 morning, 16:30 pre-workout, 21:00 evening, all America/Denver. Edit `deploy/systemd/pulsemix-pre-workout.timer` if your session starts at another time, then rerun the script.
+## 1. Track catalog (your YouTube Music favorites)
 
-## 7. Check
+Create `~/.local/share/pulsemix/catalog.json` (`chmod 600`) as a JSON array of 50–100 tracks matching `fixtures/tracks_tempo.json`:
+
+```json
+[
+  {
+    "id": "11CharVidID",
+    "artist": "Artist Name",
+    "title": "Track Title",
+    "bpm": 128,
+    "energy": 0.84,
+    "instrumental": false,
+    "familiar": true
+  }
+]
+```
+
+`bpm`, `energy`, `instrumental`, and `familiar` are optional (`id` is the 11-character YouTube video ID). Set in `~/.config/pulsemix/env`:
 
 ```sh
-cd ~/pulsemix && set -a && . ~/.config/pulsemix/env && set +a
-python3 playlist.py doctor
-python3 playlist.py run --mode gym --publish
-systemctl --user start pulsemix-run@evening.service && journalctl --user -u pulsemix-run@evening.service -n 30 --no-pager
+PULSEMIX_CATALOG=/home/kotrai/.local/share/pulsemix/catalog.json
 ```
 
-`--publish` creates or refreshes a private playlist called "PulseMix - gym" in your YouTube account.
-Delete unwanted playlists in YouTube Studio; PulseMix keeps reusing the playlist for each mode.
+Until `PULSEMIX_CATALOG` is set, runs use `fixtures/tracks.json`.
+
+## 2. Garmin Personal API key
+
+1. Sign in to Garmin Connect Web and open **Personal API Key** settings directly:
+   <https://connect.garmin.com/app/settings/personalApiToken>
+2. Click **Create Key**, read and accept the terms, pick an expiration period (up to **1 year**; Garmin emails a reminder a week before expiry), and click **Create**.
+3. Copy the key immediately (Garmin shows it only once) and click **Done**.
+4. On the server, add it to `~/.config/pulsemix/env`:
+   ```sh
+   GARMIN_PERSONAL_KEY=paste_your_personal_api_key_here
+   ```
+
+PulseMix exchanges this key at `https://personal.connectapi.garmin.com/personalapitoken-service/personal-api/personal-api-key/token` for a 24-hour bearer JWT (cached mode `600` in `~/.local/share/pulsemix/garmin_token.json`) and reads daily sleep, nightly HRV vs. your weekly baseline, Body Battery, resting heart rate, and stress.
+
+## 3. Oura OAuth app (API v2)
+
+Requires the Oura account with your active membership (Personal Access Tokens were retired in December 2025).
+
+1. Open <https://cloud.ouraring.com/oauth/applications>, sign in, and click **Create New Application**.
+2. Set:
+   - **Application Name**: `PulseMix`
+   - **Redirect URI**: `http://localhost:8787/callback`
+3. Copy the **Client ID** and **Client Secret** into `~/.config/pulsemix/env` on the server:
+   ```sh
+   OURA_CLIENT_ID=paste_client_id
+   OURA_CLIENT_SECRET=paste_client_secret
+   OURA_REDIRECT_URI=http://localhost:8787/callback
+   ```
+4. On the server, print the authorization link:
+   ```sh
+   playlist connect oura
+   ```
+5. Open the printed URL in your local browser and click **Allow**. Your browser will redirect to `http://localhost:8787/callback?code=...&state=...` ("This site can't be reached" is expected since nothing listens locally).
+6. Copy the full URL from your browser's address bar and exchange it on the server:
+   ```sh
+   playlist connect oura --code 'PASTE_FULL_REDIRECT_URL_HERE'
+   ```
+
+The refresh token is saved to `~/.local/share/pulsemix/oura_token.json` (`chmod 600`) and rotates automatically on each refresh.
+
+## 4. Google OAuth client for the YouTube Data API
+
+Publishes private playlists (`PulseMix - morning`, `PulseMix - gym`, `PulseMix - wind-down`, etc.) via the official YouTube Data API v3 within an 8,000-unit daily guard (default free quota is 10,000 units/day; no billing required).
+
+1. In <https://console.cloud.google.com/>, create a new project (e.g. `pulsemix`) with **no billing account**.
+2. Open **APIs & Services -> Library**, search for **YouTube Data API v3**, and click **Enable**.
+3. Open **Google Auth Platform** (or **APIs & Services -> OAuth consent screen**):
+   - Fill in app name (`PulseMix`) and your email for support/developer contact, with **Audience** set to **External**.
+   - Under **Audience -> Publishing status**, click **Publish app** so status becomes **In production**.
+     *(Important: leaving an External app in **Testing** makes Google expire refresh tokens every 7 days. Personal single-user apps do not need Google brand verification; you will simply click **Advanced -> Go to PulseMix (unsafe)** once during step 6.)*
+4. Open **Clients -> Create client**:
+   - **Application type**: **Desktop app**
+   - **Name**: `PulseMix CLI`
+   - Click **Create** and **Download JSON**.
+5. Copy that JSON file to the server at `~/.config/pulsemix/google_client.json` (`chmod 600`), for example from your Mac:
+   ```sh
+   scp ~/Downloads/client_secret_*.json kotrai@<server>:~/.config/pulsemix/google_client.json
+   ssh kotrai@<server> 'chmod 600 ~/.config/pulsemix/google_client.json'
+   ```
+   And set in `~/.config/pulsemix/env`:
+   ```sh
+   GOOGLE_OAUTH_CLIENT_FILE=/home/kotrai/.config/pulsemix/google_client.json
+   ```
+6. On the server, start the PKCE authorization flow:
+   ```sh
+   playlist connect youtube
+   ```
+   Open the printed URL in your browser, sign in with your YouTube Music Google account, click **Advanced -> Go to PulseMix (unsafe)** if prompted, and approve **Manage your YouTube account**.
+7. When redirected to `http://127.0.0.1:8788/callback?state=...&code=...` ("This site can't be reached" is expected), copy the **entire URL** from your browser's address bar and run on the server:
+   ```sh
+   playlist connect youtube --code 'PASTE_FULL_REDIRECT_URL_HERE'
+   ```
+
+The refresh token is saved to `~/.local/share/pulsemix/google_token.json` (`chmod 600`).
+
+## 5. Telegram (already set up in kotrai)
+
+`@katroibot` is already configured and paired in `kotrai.service` (`~/.t3/service.env` + `~/.t3/userdata/telegram-*.chat`):
+
+- **On-demand chat (`gym`, `drive`, `study`, `wind down`, `hard gym`, `👍`, `👎`, `skip track 3`)**: Works immediately with **zero extra setup**. Messages to `@katroibot` route to kotrai's `Telegram tasks` workspace, invoke the `playlist` MCP/CLI tool, and reply in the same Telegram chat.
+- **Scheduled timer pushes (8:00 a.m., 4:30 p.m. pre-workout, 9:00 p.m. America/Denver)**: Kept silent while you are on synthetic fixtures. Once your catalog/YouTube are connected and you want scheduled mixes pushed to `@katroibot`, enable kotrai reuse in `~/.config/pulsemix/env`:
+  ```sh
+  TELEGRAM_USE_KOTRAI=1
+  ```
+  PulseMix reads kotrai's existing bot token and paired chat file directly without starting a second bot poller or duplicating credentials. (Non-kotrai installs can set `TELEGRAM_BOT_TOKEN` and `TELEGRAM_CHAT_ID` instead.)
+
+## 6. Verify
+
+```sh
+playlist doctor
+playlist gym
+systemctl --user list-timers 'pulsemix-*' --no-pager
+systemctl --user start pulsemix-run@evening.service
+journalctl --user -u pulsemix-run@evening.service -n 25 --no-pager
+```
+
+To adjust the pre-workout time from `16:30` Mountain, edit `deploy/systemd/pulsemix-pre-workout.timer` and re-run `sh ~/pulsemix/deploy/install.sh`.

@@ -7,11 +7,12 @@ readings never leave connectors.py, and the run row stores only a coarse bucket.
 
 import contextlib
 import fcntl
+import hashlib
 import json
 import secrets
 from datetime import date
 from pathlib import Path
-from typing import Dict, Iterator, List, Mapping, Optional
+from typing import Dict, Iterator, List, Mapping, Optional, Tuple
 
 import connectors
 import playlist as pl
@@ -24,6 +25,7 @@ SLOTS = {
 }
 PLAYLIST_URL = "https://www.youtube.com/playlist?list="
 DEFAULT_OURA_REDIRECT = "http://localhost:8787/callback"
+TRUTHY = {"1", "true", "yes", "on"}
 
 
 @contextlib.contextmanager
@@ -33,6 +35,43 @@ def _publish_lock(home: Path) -> Iterator[None]:
     with open(str(home / "publish.lock"), "w") as handle:
         fcntl.flock(handle, fcntl.LOCK_EX)
         yield
+
+
+def resolve_telegram(
+    env: Mapping[str, str],
+    kotrai_dir: Optional[Path] = None,
+) -> Optional[Tuple[str, str]]:
+    """Return (bot_token, chat_id) from env, or from kotrai's paired Telegram state when enabled."""
+    token = (env.get("TELEGRAM_BOT_TOKEN") or "").strip()
+    chat_id = (env.get("TELEGRAM_CHAT_ID") or "").strip()
+    if token and chat_id:
+        return token, chat_id
+    use_kotrai = (env.get("TELEGRAM_USE_KOTRAI") or "").strip().lower() in TRUTHY
+    if not use_kotrai:
+        return None
+    return _read_kotrai_telegram(env, kotrai_dir)
+
+
+def _read_kotrai_telegram(
+    env: Mapping[str, str],
+    kotrai_dir: Optional[Path] = None,
+) -> Optional[Tuple[str, str]]:
+    base = Path(kotrai_dir) if kotrai_dir is not None else (Path.home() / ".t3")
+    service_env = pl.parse_env_file(base / "service.env")
+    token = (env.get("TELEGRAM_BOT_TOKEN") or service_env.get("TELEGRAM_BOT_TOKEN") or "").strip()
+    if not token:
+        return None
+    digest = hashlib.sha256(token.encode("utf-8")).hexdigest()[:24]
+    chat_file = base / "userdata" / ("telegram-%s.chat" % digest)
+    if not chat_file.exists():
+        return None
+    try:
+        stored = chat_file.read_text(encoding="utf-8").strip()
+    except OSError:
+        return None
+    if not stored.isdigit() or int(stored) <= 0:
+        return None
+    return token, stored
 
 
 def run_mix(
@@ -48,10 +87,12 @@ def run_mix(
     today: Optional[date],
     env: Mapping[str, str],
     transport: connectors.Transport = connectors.urllib_transport,
+    kotrai_dir: Optional[Path] = None,
 ) -> Dict[str, object]:
     if slot:
         mode, key = SLOTS[slot]
     else:
+        mode, hard = pl.parse_mode_intent(mode or "", hard=hard)
         key = "mode-%s" % mode
     today = today or date.today()
     db_path = Path(db_path)
@@ -83,7 +124,12 @@ def run_mix(
         "adjustment": adjustment.reason,
         "notes": notes,
         "tracks": [
-            {"position": index, "title": item.track.title, "artist": item.track.artist, "url": item.url}
+            {
+                "position": index,
+                "title": item.track.title,
+                "artist": item.track.artist,
+                "url": item.url,
+            }
             for index, item in enumerate(result.tracks, start=1)
         ],
         "publish": None,
@@ -92,7 +138,9 @@ def run_mix(
     if publish:
         report["publish"] = publish_run(db_path, result, env, transport)
     if notify:
-        report["notified"] = notify_run(result, report["publish"], env, transport)
+        report["notified"] = notify_run(
+            result, report["publish"], env, transport, kotrai_dir=kotrai_dir
+        )
     return report
 
 
@@ -103,20 +151,30 @@ def publish_run(
     transport: connectors.Transport,
 ) -> Dict[str, object]:
     db_path = Path(db_path)
+    home = db_path.parent
     run = pl.resolve_run(db_path, str(result.run_id))
     if run["published_at"]:
         return {"status": "already published", "playlist_id": run["published_playlist_id"]}
 
-    missing = [name for name in ("GOOGLE_OAUTH_CLIENT_FILE", "GOOGLE_REFRESH_TOKEN") if not env.get(name)]
+    client_file, refresh_token = publisher.resolve_youtube_credentials(env, home)
+    missing = []
+    if not client_file:
+        missing.append("GOOGLE_OAUTH_CLIENT_FILE")
+    if not refresh_token:
+        missing.append("GOOGLE_REFRESH_TOKEN")
     if missing:
-        return {"status": "not connected", "reason": "set %s in the environment file" % ", ".join(missing)}
+        return {
+            "status": "not connected",
+            "reason": "run 'playlist connect youtube' or set %s in the environment file"
+            % ", ".join(missing),
+        }
 
     label = result.mode + (" (hard)" if result.hard else "")
     video_ids = [item.track.id for item in result.tracks]
-    with _publish_lock(db_path.parent):
+    with _publish_lock(home):
         try:
-            client = publisher.load_client(env["GOOGLE_OAUTH_CLIENT_FILE"])
-            token = publisher.access_token(client, env["GOOGLE_REFRESH_TOKEN"], transport)
+            client = publisher.load_client(client_file)
+            token = publisher.access_token(client, refresh_token, transport)
             outcome = publisher.publish_playlist(
                 token=token,
                 playlist_id=pl.get_playlist_id(db_path, result.playlist_key or ""),
@@ -149,11 +207,12 @@ def notify_run(
     publish_outcome: object,
     env: Mapping[str, str],
     transport: connectors.Transport,
+    kotrai_dir: Optional[Path] = None,
 ) -> bool:
-    token = env.get("TELEGRAM_BOT_TOKEN")
-    chat_id = env.get("TELEGRAM_CHAT_ID")
-    if not token or not chat_id:
+    creds = resolve_telegram(env, kotrai_dir=kotrai_dir)
+    if not creds:
         return False
+    token, chat_id = creds
     label = result.mode + (" (hard)" if result.hard else "")
     lines = ["PulseMix %s: %d tracks" % (label, result.delivered)]
     if isinstance(publish_outcome, dict) and publish_outcome.get("url"):
@@ -187,7 +246,11 @@ def print_run(report: Dict[str, object], as_json: bool) -> None:
         print("notified: telegram")
 
 
-def doctor_lines(env: Mapping[str, str], db_path: Path) -> List[str]:
+def doctor_lines(
+    env: Mapping[str, str],
+    db_path: Path,
+    kotrai_dir: Optional[Path] = None,
+) -> List[str]:
     db_path = Path(db_path)
     home = db_path.parent
 
@@ -197,36 +260,113 @@ def doctor_lines(env: Mapping[str, str], db_path: Path) -> List[str]:
     catalog = env.get("PULSEMIX_CATALOG") or str(pl.DEFAULT_FIXTURES)
     quota = pl.quota_used(db_path)
     oura_cache = (home / "oura_token.json").exists()
+    google_cache = publisher.google_token_cache(home).exists()
+    garmin_cache = (home / "garmin_token.json").exists()
+    has_garmin = connectors.garmin_key(env) is not None
+
+    kotrai_paired = _read_kotrai_telegram(env, kotrai_dir) is not None
+    if env.get("TELEGRAM_BOT_TOKEN") and env.get("TELEGRAM_CHAT_ID"):
+        tg_line = "telegram: bot token set, chat id set (scheduled notices enabled)"
+    elif resolve_telegram(env, kotrai_dir) is not None:
+        tg_line = "telegram: kotrai paired chat enabled for scheduled notices (@katroibot live)"
+    elif kotrai_paired:
+        tg_line = (
+            "telegram: @katroibot paired in kotrai (chat route live; set TELEGRAM_USE_KOTRAI=1 "
+            "when ready for scheduled pushes)"
+        )
+    else:
+        tg_line = "telegram: bot token %s, chat id %s" % (
+            present("TELEGRAM_BOT_TOKEN"),
+            present("TELEGRAM_CHAT_ID"),
+        )
+
     return [
         "database: %s (%s)" % (db_path, "present" if db_path.exists() else "created on first run"),
         "catalog: %s (%s)" % (catalog, "present" if Path(catalog).exists() else "missing"),
-        "youtube: client file %s, refresh token %s, quota today %d of %d"
-        % (present("GOOGLE_OAUTH_CLIENT_FILE"), present("GOOGLE_REFRESH_TOKEN"), quota, publisher.QUOTA_BUDGET),
+        "youtube: client file %s, token %s, quota today %d of %d"
+        % (
+            present("GOOGLE_OAUTH_CLIENT_FILE"),
+            "cached" if google_cache else ("env refresh token" if env.get("GOOGLE_REFRESH_TOKEN") else "missing"),
+            quota,
+            publisher.QUOTA_BUDGET,
+        ),
         "oura: client %s, token %s"
-        % ("set" if env.get("OURA_CLIENT_ID") and env.get("OURA_CLIENT_SECRET") else "missing",
-           "cached" if oura_cache else ("env refresh token" if env.get("OURA_REFRESH_TOKEN") else "missing")),
-        "garmin: personal key %s; fixture only until the Personal API mapping is built" % present("GARMIN_PERSONAL_KEY"),
-        "telegram: bot token %s, chat id %s" % (present("TELEGRAM_BOT_TOKEN"), present("TELEGRAM_CHAT_ID")),
+        % (
+            "set" if env.get("OURA_CLIENT_ID") and env.get("OURA_CLIENT_SECRET") else "missing",
+            "cached" if oura_cache else ("env refresh token" if env.get("OURA_REFRESH_TOKEN") else "missing"),
+        ),
+        "garmin: personal key %s%s"
+        % (
+            "set" if has_garmin else "missing (using fixture until set)",
+            ", bearer cached" if garmin_cache else "",
+        ),
+        tg_line,
     ]
 
 
-def connect_oura(env: Mapping[str, str], home: Path, code: Optional[str]) -> int:
+def connect_oura(
+    env: Mapping[str, str],
+    home: Path,
+    code: Optional[str],
+    transport: connectors.Transport = connectors.urllib_transport,
+) -> int:
     client_id = env.get("OURA_CLIENT_ID")
     client_secret = env.get("OURA_CLIENT_SECRET")
     if not client_id or not client_secret:
-        print("error: set OURA_CLIENT_ID and OURA_CLIENT_SECRET in the environment file first")
+        print("error: set OURA_CLIENT_ID and OURA_CLIENT_SECRET in ~/.config/pulsemix/env first")
         return 2
     redirect = env.get("OURA_REDIRECT_URI") or DEFAULT_OURA_REDIRECT
     if not code:
         url = connectors.oura_authorize_url(client_id, redirect, secrets.token_urlsafe(16))
-        print("1. Open this URL and approve access:\n%s" % url)
-        print("2. Copy the code= value from the page you are sent to, then run:")
-        print("   python3 playlist.py connect oura --code CODE")
+        print("1. Open this URL in your browser and approve access:\n%s" % url)
+        print("2. Copy the redirect URL (or its code= parameter) and run:")
+        print("   playlist connect oura --code 'PASTE_URL_OR_CODE'")
         return 0
     try:
-        connectors.oura_exchange_code(home, client_id, client_secret, redirect, code)
+        connectors.oura_exchange_code(
+            home, client_id, client_secret, redirect, code, transport=transport
+        )
     except connectors.ConnectorError as exc:
         print("error: %s" % exc)
         return 2
     print("Oura connected. Token cached in %s (mode 600)." % (home / "oura_token.json"))
+    return 0
+
+
+def connect_youtube(
+    env: Mapping[str, str],
+    home: Path,
+    code: Optional[str],
+    transport: connectors.Transport = connectors.urllib_transport,
+) -> int:
+    client_path = env.get("GOOGLE_OAUTH_CLIENT_FILE") or ""
+    if not client_path:
+        default_client = Path.home() / ".config" / "pulsemix" / "google_client.json"
+        if default_client.exists():
+            client_path = str(default_client)
+    if not client_path:
+        print("error: save the Desktop OAuth JSON to ~/.config/pulsemix/google_client.json and set GOOGLE_OAUTH_CLIENT_FILE first")
+        return 2
+    try:
+        client = publisher.load_client(client_path)
+    except publisher.PublishError as exc:
+        print("error: %s" % exc)
+        return 2
+
+    redirect = env.get("GOOGLE_REDIRECT_URI") or publisher.DEFAULT_GOOGLE_REDIRECT
+    if not code:
+        url = publisher.google_authorize_url(home, client, redirect_uri=redirect)
+        print("1. Open this URL in your browser, sign in, and approve YouTube access:\n%s" % url)
+        print("2. After redirect to 127.0.0.1 (page load error is expected), copy the full address-bar URL and run:")
+        print("   playlist connect youtube --code 'PASTE_URL_OR_CODE'")
+        return 0
+    try:
+        publisher.google_exchange_code(home, client, code, redirect_uri=redirect, transport=transport)
+    except (publisher.PublishError, connectors.ConnectorError) as exc:
+        print("error: %s" % exc)
+        return 2
+    print(
+        "YouTube connected. Refresh token cached in %s (mode 600)."
+        % publisher.google_token_cache(home)
+    )
     return 0
