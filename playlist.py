@@ -8,10 +8,12 @@ and run history live in a local SQLite file.
 import argparse
 import hashlib
 import json
+import os
 import re
 import sqlite3
 import statistics
 import sys
+import time
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
@@ -20,7 +22,8 @@ from typing import Dict, Iterable, List, Optional, Sequence, Tuple
 
 ROOT = Path(__file__).resolve().parent
 DEFAULT_FIXTURES = ROOT / "fixtures" / "tracks.json"
-DEFAULT_DB = ROOT / "local" / "playlist.sqlite"
+DEFAULT_HOME = Path(os.environ.get("PULSEMIX_HOME") or (ROOT / "local"))
+DEFAULT_DB = DEFAULT_HOME / "playlist.sqlite"
 
 TRACK_ID_RE = r"^[A-Za-z0-9_-]{11}$"
 TRACK_ID_PATTERN = re.compile(TRACK_ID_RE)
@@ -139,6 +142,10 @@ class BuildResult:
     liked_ids: Tuple[str, ...] = ()
     feedback_contextual: int = 0
     feedback_overall: int = 0
+    slot: Optional[str] = None
+    playlist_key: Optional[str] = None
+    body_bucket: str = "default"
+    adjustment: str = ""
 
 
 def median(values: Iterable[float]) -> float:
@@ -147,6 +154,18 @@ def median(values: Iterable[float]) -> float:
 
 def track_url(track_id: str) -> str:
     return YOUTUBE_URL + track_id
+
+
+def shift_band(band: Mode, bpm_delta: float, energy_delta: float) -> Mode:
+    if not bpm_delta and not energy_delta:
+        return band
+    return replace(
+        band,
+        bpm_lo=band.bpm_lo + bpm_delta,
+        bpm_hi=band.bpm_hi + bpm_delta,
+        energy_lo=max(0.0, band.energy_lo + energy_delta),
+        energy_hi=max(0.0, band.energy_hi + energy_delta),
+    )
 
 
 def mode_band(mode: str, hard: bool = False) -> Mode:
@@ -340,10 +359,12 @@ def rank_tracks(
     liked_ids: Sequence[str] = (),
     feedback: Sequence[FeedbackRow] = (),
     count: int = DEFAULT_COUNT,
+    bpm_delta: float = 0.0,
+    energy_delta: float = 0.0,
 ) -> BuildResult:
     if count < MIN_LINKS or count > MAX_LINKS:
         raise ValueError("count must be between %d and %d" % (MIN_LINKS, MAX_LINKS))
-    band = mode_band(mode, hard)
+    band = shift_band(mode_band(mode, hard), bpm_delta, energy_delta)
     baseline, resolved = resolve_features(tracks)
 
     by_id = {track.id: track for track in tracks}
@@ -423,7 +444,32 @@ CREATE TABLE IF NOT EXISTS feedback (
     UNIQUE (track_id, mode)
 );
 CREATE INDEX IF NOT EXISTS feedback_track_idx ON feedback(track_id);
+CREATE TABLE IF NOT EXISTS playlists (
+    playlist_key TEXT PRIMARY KEY,
+    playlist_id TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS quota_spend (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    spent_at TEXT NOT NULL,
+    units INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS processed_messages (
+    message_key TEXT PRIMARY KEY,
+    created_at TEXT NOT NULL
+);
 """
+
+# Columns added after the first release; ALTER runs once per missing column.
+RUN_COLUMNS = {
+    "slot": "TEXT",
+    "playlist_key": "TEXT",
+    "body_bucket": "TEXT NOT NULL DEFAULT 'default'",
+    "published_playlist_id": "TEXT",
+    "published_at": "TEXT",
+    "publish_error": "TEXT",
+    "thumb": "TEXT",
+}
 
 
 def _now() -> str:
@@ -456,6 +502,15 @@ def _database(db_path: Path):
 def init_db(db_path: Path) -> None:
     with _database(db_path) as conn:
         conn.executescript(SCHEMA)
+        existing = {row["name"] for row in conn.execute("PRAGMA table_info(runs)")}
+        for column, declaration in RUN_COLUMNS.items():
+            if column in existing:
+                continue
+            try:
+                conn.execute("ALTER TABLE runs ADD COLUMN %s %s" % (column, declaration))
+            except sqlite3.OperationalError as exc:
+                if "duplicate column" not in str(exc):  # a concurrent run added it first
+                    raise
 
 
 def _insert_run(conn: sqlite3.Connection, result: BuildResult) -> int:
@@ -463,8 +518,9 @@ def _insert_run(conn: sqlite3.Connection, result: BuildResult) -> int:
         """
         INSERT INTO runs (
             mode, hard, requested, delivered, baseline_bpm, baseline_energy,
-            baseline_bpm_source, baseline_energy_source, imputed, seed_ids, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            baseline_bpm_source, baseline_energy_source, imputed, seed_ids, created_at,
+            slot, playlist_key, body_bucket
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """,
         (
             result.mode,
@@ -478,6 +534,9 @@ def _insert_run(conn: sqlite3.Connection, result: BuildResult) -> int:
             result.baseline.imputed,
             json.dumps(list(result.liked_ids)),
             _now(),
+            result.slot,
+            result.playlist_key,
+            result.body_bucket,
         ),
     )
     run_id = int(cursor.lastrowid)
@@ -516,6 +575,12 @@ def build_playlist(
     count: int = DEFAULT_COUNT,
     db_path: Optional[Path] = None,
     feedback: Optional[Sequence[FeedbackRow]] = None,
+    bpm_delta: float = 0.0,
+    energy_delta: float = 0.0,
+    slot: Optional[str] = None,
+    playlist_key: Optional[str] = None,
+    body_bucket: str = "default",
+    adjustment: str = "",
 ) -> BuildResult:
     if len(tracks) < MIN_LINKS:
         raise ValueError(
@@ -530,6 +595,11 @@ def build_playlist(
         liked_ids=liked_ids,
         feedback=feedback,
         count=count,
+        bpm_delta=bpm_delta,
+        energy_delta=energy_delta,
+    )
+    result = replace(
+        result, slot=slot, playlist_key=playlist_key, body_bucket=body_bucket, adjustment=adjustment
     )
     if db_path is None:
         return result
@@ -563,6 +633,134 @@ def record_feedback(db_path: Path, track_id: str, mode: str, verdict: str) -> st
             (verdict, _now(), track_id, mode),
         )
         return "updated"
+
+
+def resolve_run(db_path: Path, ref: str) -> Dict[str, object]:
+    """Return a run row as a dict. `ref` is a run id or 'last'."""
+    init_db(db_path)
+    with _database(db_path) as conn:
+        if ref == "last":
+            row = conn.execute("SELECT * FROM runs ORDER BY id DESC LIMIT 1").fetchone()
+        else:
+            if not ref.isdigit():
+                raise ValueError("run must be a run id or 'last'")
+            row = conn.execute("SELECT * FROM runs WHERE id = ?", (int(ref),)).fetchone()
+    if row is None:
+        raise ValueError("no such run: %s" % ref)
+    return dict(row)
+
+
+def run_tracks(db_path: Path, run_id: int) -> List[Tuple[int, str]]:
+    with _database(db_path) as conn:
+        rows = conn.execute(
+            "SELECT position, track_id FROM run_tracks WHERE run_id = ? ORDER BY position",
+            (run_id,),
+        ).fetchall()
+    return [(row["position"], row["track_id"]) for row in rows]
+
+
+def record_run_feedback(
+    db_path: Path, run_ref: str, verdict: str, position: Optional[int] = None
+) -> str:
+    """Apply a verdict to one track of a saved run, or to the whole run as a playlist thumb.
+
+    A playlist thumb fills in track verdicts only where none exists, so an explicit
+    track verdict is never overwritten. The run keeps its first thumb.
+    """
+    if verdict not in VERDICTS:
+        raise ValueError("verdict must be one of: %s" % ", ".join(VERDICTS))
+    run = resolve_run(db_path, run_ref)
+    if position is not None:
+        matches = [track_id for pos, track_id in run_tracks(db_path, int(run["id"])) if pos == position]
+        if not matches:
+            raise ValueError("run %s has no track at position %s" % (run["id"], position))
+        return record_feedback(db_path, matches[0], str(run["mode"]), verdict)
+
+    if run["thumb"] is not None:
+        return "unchanged"
+    filled = 0
+    with _database(db_path) as conn:
+        conn.execute("UPDATE runs SET thumb = ? WHERE id = ?", (verdict, int(run["id"])))
+        for _, track_id in run_tracks(db_path, int(run["id"])):
+            present = conn.execute(
+                "SELECT 1 FROM feedback WHERE track_id = ? AND mode = ?", (track_id, run["mode"])
+            ).fetchone()
+            if present is None:
+                conn.execute(
+                    "INSERT INTO feedback (track_id, mode, verdict, updated_at) VALUES (?, ?, ?, ?)",
+                    (track_id, run["mode"], verdict, _now()),
+                )
+                filled += 1
+    return "filled %d track(s)" % filled
+
+
+def message_seen(db_path: Path, message_key: str) -> bool:
+    init_db(db_path)
+    with _database(db_path) as conn:
+        row = conn.execute(
+            "SELECT 1 FROM processed_messages WHERE message_key = ?", (message_key,)
+        ).fetchone()
+    return row is not None
+
+
+def mark_message(db_path: Path, message_key: str) -> None:
+    """Call after the action succeeds, so a failed attempt can be retried."""
+    init_db(db_path)
+    with _database(db_path) as conn:
+        conn.execute(
+            "INSERT OR IGNORE INTO processed_messages (message_key, created_at) VALUES (?, ?)",
+            (message_key, _now()),
+        )
+
+
+def get_playlist_id(db_path: Path, key: str) -> Optional[str]:
+    init_db(db_path)
+    with _database(db_path) as conn:
+        row = conn.execute("SELECT playlist_id FROM playlists WHERE playlist_key = ?", (key,)).fetchone()
+    return row["playlist_id"] if row else None
+
+
+def set_playlist_id(db_path: Path, key: str, playlist_id: str) -> None:
+    init_db(db_path)
+    with _database(db_path) as conn:
+        conn.execute(
+            """
+            INSERT INTO playlists (playlist_key, playlist_id, updated_at) VALUES (?, ?, ?)
+            ON CONFLICT(playlist_key) DO UPDATE SET playlist_id = excluded.playlist_id,
+                                                    updated_at = excluded.updated_at
+            """,
+            (key, playlist_id, _now()),
+        )
+
+
+def record_publish(db_path: Path, run_id: int, playlist_id: Optional[str], error: Optional[str]) -> None:
+    init_db(db_path)
+    with _database(db_path) as conn:
+        if error is None:
+            conn.execute(
+                "UPDATE runs SET published_playlist_id = ?, published_at = ?, publish_error = NULL WHERE id = ?",
+                (playlist_id, _now(), run_id),
+            )
+        else:
+            conn.execute("UPDATE runs SET publish_error = ? WHERE id = ?", (error[:300], run_id))
+
+
+def quota_used(db_path: Path) -> int:
+    """Units spent in the last 24 hours. YouTube resets at Pacific midnight, so a rolling
+    window is the conservative choice: any 24-hour span stays under the budget."""
+    init_db(db_path)
+    cutoff = datetime.fromtimestamp(time.time() - 24 * 3600, timezone.utc).isoformat(timespec="seconds")
+    with _database(db_path) as conn:
+        row = conn.execute(
+            "SELECT COALESCE(SUM(units), 0) AS total FROM quota_spend WHERE spent_at >= ?", (cutoff,)
+        ).fetchone()
+    return int(row["total"])
+
+
+def spend_quota(db_path: Path, units: int) -> None:
+    init_db(db_path)
+    with _database(db_path) as conn:
+        conn.execute("INSERT INTO quota_spend (spent_at, units) VALUES (?, ?)", (_now(), units))
 
 
 def _feedback_rows(conn: sqlite3.Connection) -> List[FeedbackRow]:
@@ -798,6 +996,38 @@ def _print_status(report: Dict[str, object], as_json: bool) -> None:
         )
 
 
+def _parse_day(value: Optional[str]):
+    if value is None:
+        return None
+    try:
+        return datetime.strptime(value, "%Y-%m-%d").date()
+    except ValueError:
+        raise ValueError("--today must be YYYY-MM-DD")
+
+
+def _feedback_command(args: argparse.Namespace) -> int:
+    db_path = Path(args.db)
+    key = "feedback:" + args.message_id if args.message_id else None
+    if key and message_seen(db_path, key):
+        outcome = "duplicate"
+    else:
+        if args.run is not None:
+            outcome = record_run_feedback(db_path, args.run, args.verdict, args.position)
+        else:
+            if not args.track_id or not args.mode:
+                raise ValueError("give TRACK_ID and --mode, or --run with an optional --position")
+            outcome = record_feedback(db_path, args.track_id, args.mode, args.verdict)
+        if key:
+            mark_message(db_path, key)
+
+    target = args.track_id or ("run %s position %s" % (args.run, args.position) if args.position else "run %s" % args.run)
+    if args.json:
+        print(json.dumps({"target": target, "verdict": args.verdict, "outcome": outcome}, sort_keys=True))
+    else:
+        print("%s / %s (%s)" % (target, args.verdict, outcome))
+    return 0
+
+
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="Fixture-only body playlist MVP (no network, no accounts)."
@@ -815,10 +1045,13 @@ def _parser() -> argparse.ArgumentParser:
     build.add_argument("--db", default=str(DEFAULT_DB))
     build.add_argument("--json", action="store_true")
 
-    feedback = subparsers.add_parser("feedback", help="save one contextual verdict (deduplicated)")
-    feedback.add_argument("track_id")
-    feedback.add_argument("--mode", required=True, choices=tuple(MODES))
+    feedback = subparsers.add_parser("feedback", help="save a verdict for a track, a run position, or a whole run")
+    feedback.add_argument("track_id", nargs="?", help="track id, with --mode")
+    feedback.add_argument("--mode", choices=tuple(MODES))
+    feedback.add_argument("--run", metavar="RUN", help="run id or 'last': with --position, a track; otherwise a playlist thumb")
+    feedback.add_argument("--position", type=int)
     feedback.add_argument("--verdict", required=True, choices=VERDICTS)
+    feedback.add_argument("--message-id", help="chat message id; a repeat delivery is ignored")
     feedback.add_argument("--db", default=str(DEFAULT_DB))
     feedback.add_argument("--json", action="store_true")
 
@@ -826,6 +1059,28 @@ def _parser() -> argparse.ArgumentParser:
     status.add_argument("--fixtures", default=str(DEFAULT_FIXTURES))
     status.add_argument("--db", default=str(DEFAULT_DB))
     status.add_argument("--json", action="store_true")
+
+    run = subparsers.add_parser("run", help="build a mix from body state, optionally publish and notify")
+    group = run.add_mutually_exclusive_group(required=True)
+    group.add_argument("--slot", choices=("morning", "pre-workout", "evening"),
+                       help="scheduled slot; sets the mode and its playlist")
+    group.add_argument("--mode", choices=tuple(MODES), help="on-demand mode")
+    run.add_argument("--hard", action="store_true", help="gym only: raise the target band")
+    run.add_argument("--publish", action="store_true", help="write a private YouTube playlist")
+    run.add_argument("--notify", action="store_true", help="send the result to the Telegram chat")
+    run.add_argument("--count", type=int, default=DEFAULT_COUNT)
+    run.add_argument("--today", help="YYYY-MM-DD, for replaying a day")
+    run.add_argument("--fixtures", help="track catalog (default: $PULSEMIX_CATALOG, else the demo fixture)")
+    run.add_argument("--db", default=str(DEFAULT_DB))
+    run.add_argument("--json", action="store_true")
+
+    doctor = subparsers.add_parser("doctor", help="show which connectors are configured (no secret values)")
+    doctor.add_argument("--db", default=str(DEFAULT_DB))
+
+    connect = subparsers.add_parser("connect", help="connect Oura (prints the URL, or exchanges --code)")
+    connect.add_argument("service", choices=("oura",))
+    connect.add_argument("--code", help="authorization code from the redirect URL")
+    connect.add_argument("--db", default=str(DEFAULT_DB), help="its folder holds the Oura token cache")
     return parser
 
 
@@ -847,24 +1102,37 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             return 0
 
         if args.command == "feedback":
-            outcome = record_feedback(Path(args.db), args.track_id, args.mode, args.verdict)
-            if args.json:
-                print(
-                    json.dumps(
-                        {
-                            "track_id": args.track_id,
-                            "mode": args.mode,
-                            "verdict": args.verdict,
-                            "outcome": outcome,
-                        },
-                        sort_keys=True,
-                    )
-                )
-            else:
-                print("%s / %s / %s (%s)" % (args.track_id, args.mode, args.verdict, outcome))
+            return _feedback_command(args)
+
+        # Imported here: mix.py imports this module for the database helpers.
+        import mix
+
+        db_path = Path(args.db)
+        if args.command == "run":
+            report = mix.run_mix(
+                db_path=db_path,
+                fixtures=Path(args.fixtures) if args.fixtures else None,
+                mode=args.mode,
+                slot=args.slot,
+                hard=args.hard,
+                publish=args.publish,
+                notify=args.notify,
+                count=args.count,
+                today=_parse_day(args.today),
+                env=dict(os.environ),
+            )
+            mix.print_run(report, args.json)
             return 0
 
-        report = status_report(Path(args.db), Path(args.fixtures))
+        if args.command == "doctor":
+            for line in mix.doctor_lines(dict(os.environ), db_path):
+                print(line)
+            return 0
+
+        if args.command == "connect":
+            return mix.connect_oura(dict(os.environ), db_path.parent, args.code)
+
+        report = status_report(db_path, Path(args.fixtures))
         _print_status(report, args.json)
         return 0
     except (ValueError, OSError) as exc:

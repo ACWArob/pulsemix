@@ -1,0 +1,9 @@
+[Unit]
+Description=PulseMix pre-workout mix, 16:30 Mountain (change to your usual session start)
+
+[Timer]
+OnCalendar=*-*-* 16:30:00 America/Denver
+Unit=pulsemix-run@pre-workout.service
+
+[Install]
+WantedBy=timers.target

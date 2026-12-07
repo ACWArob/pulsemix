@@ -1,0 +1,9 @@
+[Unit]
+Description=PulseMix morning mix, 08:00 Mountain
+
+[Timer]
+OnCalendar=*-*-* 08:00:00 America/Denver
+Unit=pulsemix-run@morning.service
+
+[Install]
+WantedBy=timers.target

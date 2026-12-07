@@ -1,0 +1,12 @@
+[Unit]
+Description=PulseMix %i mix
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=%h/pulsemix
+# Secrets live here, outside the repo, mode 600. A missing file is allowed: the run reports what is not connected.
+EnvironmentFile=-%h/.config/pulsemix/env
+Environment=PULSEMIX_HOME=%h/.local/share/pulsemix
+ExecStart=/usr/bin/python3 %h/pulsemix/playlist.py run --slot %i --publish --notify
