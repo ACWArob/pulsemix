@@ -188,6 +188,8 @@ class Mode:
 MODES = {
     "morning": Mode("morning", 100, 125, 0.55, 0.75, 0.02),
     "gym": Mode("gym", 125, 160, 0.82, 1.0, 0.0),
+    "run": Mode("run", 135, 175, 0.72, 1.0, 0.0),
+    "party": Mode("party", 110, 145, 0.75, 1.0, 0.0),
     "drive": Mode("drive", 95, 130, 0.60, 0.80, 0.01),
     "study": Mode("study", 70, 100, 0.20, 0.45, 0.06),
     "wind-down": Mode("wind-down", 60, 90, 0.0, 0.30, 0.08),
@@ -196,6 +198,8 @@ HARD_GYM = Mode("gym", 140, 175, 0.90, 1.0, 0.0)
 MODE_ALIASES = {
     "morning": "morning",
     "gym": "gym",
+    "run": "run",
+    "party": "party",
     "drive": "drive",
     "study": "study",
     "wind-down": "wind-down",

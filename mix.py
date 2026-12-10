@@ -88,6 +88,11 @@ def run_mix(
     env: Mapping[str, str],
     transport: connectors.Transport = connectors.urllib_transport,
     kotrai_dir: Optional[Path] = None,
+    track_pool: Optional[Sequence[pl.Track]] = None,
+    vibe_bpm: float = 0.0,
+    vibe_energy: float = 0.0,
+    fixture_body: bool = True,
+    playlist_key: Optional[str] = None,
 ) -> Dict[str, object]:
     if slot:
         mode, key = SLOTS[slot]
@@ -99,9 +104,12 @@ def run_mix(
     home = db_path.parent
     catalog_path = pl.resolve_catalog(env, home=home, fixtures=fixtures)
 
-    state, notes = connectors.read_body_state(today, env, home, transport)
-    tracks = pl.load_tracks(catalog_path)
-    if fixtures is None and catalog_path != pl.DEFAULT_FIXTURES and len(tracks) < pl.MIN_LINKS:
+    key = playlist_key or key
+    state, notes = connectors.read_body_state(
+        today, env, home, transport, fixture_fallback=fixture_body
+    )
+    tracks = pl.load_tracks(catalog_path) if track_pool is None else track_pool
+    if track_pool is None and fixtures is None and catalog_path != pl.DEFAULT_FIXTURES and len(tracks) < pl.MIN_LINKS:
         notes.append(
             "catalog has %d track(s) (need at least %d); using fixture tracks"
             % (len(tracks), pl.MIN_LINKS)
@@ -114,8 +122,8 @@ def run_mix(
         hard=hard,
         count=count,
         db_path=db_path,
-        bpm_delta=adjustment.bpm_delta,
-        energy_delta=adjustment.energy_delta,
+        bpm_delta=adjustment.bpm_delta + vibe_bpm,
+        energy_delta=adjustment.energy_delta + vibe_energy,
         slot=slot,
         playlist_key=key,
         body_bucket=adjustment.bucket,

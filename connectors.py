@@ -481,6 +481,8 @@ def read_body_state(
     env: Mapping[str, str],
     home: Path,
     transport: Transport = urllib_transport,
+    *,
+    fixture_fallback: bool = True,
 ) -> Tuple[Optional[BodyState], List[str]]:
     """Return the best available state and notes about which sources were used."""
     notes: List[str] = []
@@ -505,6 +507,8 @@ def read_body_state(
             merged = _merge_states(merged, extra)
         return merged, notes
 
+    if not fixture_fallback:
+        return None, notes
     if has_garmin or has_oura:
         notes.append("falling back to the fixture state")
     else:

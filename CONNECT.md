@@ -1,11 +1,26 @@
 # Connect your accounts
 
-PulseMix runs on bundled synthetic fixtures until you connect your own accounts on the server.
-Never paste keys, OAuth secrets, or refresh tokens into chat or commit them to git.
-Every secret lives in untracked mode-`600` files owned by `kotrai` on the Linux server.
+PulseMix can preview a demo mix before you connect your accounts.
+Keep credentials in untracked mode-`600` files on the host running PulseMix.
 
-Run the server commands below over SSH as the `kotrai` service user on your Linux host.
-`playlist` is installed on `$PATH` (`~/.local/bin/playlist`); run `playlist doctor` after each step to check status without printing secret values.
+## Web app
+
+1. On the Mac or Linux host, create the private configuration file in step 0. From the checkout, use `./bin/playlist` in place of `playlist` in the account instructions below. Run the YouTube OAuth steps as the same OS user who will run the app. Connect Garmin or Oura if you use them.
+2. Run `./bin/playlist import` to refresh **My style** from your playlists and available history. See step 1 for the optional history setup. **Discover** uses the same catalog to filter familiar artists and requires YouTube OAuth for search.
+3. Run `python3 web_app.py` and open `http://127.0.0.1:8765` on the host. The server reads local credentials. The browser only sends mix requests.
+
+For phone and tablet access, use [Tailscale Serve](https://tailscale.com/docs/features/tailscale-serve) on a tailnet where HTTPS is enabled. Choose a free HTTPS port, set the DNS name and Tailscale login below, then run the app and proxy in separate terminals.
+
+```sh
+python3 web_app.py --tailnet-host machine.example.ts.net:8443 --tailnet-user you@example.com
+tailscale serve --bg --https=8443 http://127.0.0.1:8765
+```
+
+Keep the host awake and the app process running. Open the HTTPS URL from Serve on a device signed into Tailscale with the allowed login. Use Safari’s **Add to Home Screen** on iPhone or iPad, or Chrome’s **Install app** or **Add to Home screen** on Android. To turn off sharing, run `tailscale serve --https=8443 off`.
+
+## Account setup for CLI, web, and Linux service
+
+For the Linux service, run the commands below as the `kotrai` service user. The install script puts `playlist` on `$PATH` (`~/.local/bin/playlist`). Run `playlist doctor` after each step to check status without printing secret values.
 
 ## 0. Private environment file
 
@@ -14,7 +29,7 @@ Run the server commands below over SSH as the `kotrai` service user on your Linu
 ```sh
 mkdir -p ~/.config/pulsemix ~/.local/share/pulsemix
 chmod 700 ~/.config/pulsemix ~/.local/share/pulsemix
-[ -f ~/.config/pulsemix/env ] || cp ~/pulsemix/.env.example ~/.config/pulsemix/env
+[ -f ~/.config/pulsemix/env ] || cp .env.example ~/.config/pulsemix/env
 chmod 600 ~/.config/pulsemix/env
 nano ~/.config/pulsemix/env
 ```

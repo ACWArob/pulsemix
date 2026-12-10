@@ -105,6 +105,7 @@ def call_playlist_tool(
     env: Mapping[str, str],
     fixtures: Optional[Path] = None,
     transport: connectors.Transport = connectors.urllib_transport,
+    run_mix: Callable[..., Dict[str, object]] = mix.run_mix,
 ) -> Dict[str, object]:
     action = str(arguments.get("action") or "").strip().lower()
     if not action:
@@ -183,7 +184,7 @@ def call_playlist_tool(
         hard = bool(arguments.get("hard", False))
         publish = bool(arguments.get("publish", True))
         count = int(arguments.get("count", pl.DEFAULT_COUNT))
-        report = mix.run_mix(
+        report = run_mix(
             db_path=db_path,
             fixtures=fixtures,
             mode=raw_mode,

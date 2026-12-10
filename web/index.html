@@ -1,0 +1,71 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#10120e">
+  <title>PulseMix</title>
+  <link rel="stylesheet" href="/app.css">
+  <link rel="manifest" href="/manifest.webmanifest">
+  <link rel="icon" href="/icon.png">
+  <link rel="apple-touch-icon" href="/icon.png">
+  <script src="/app.js" defer></script>
+</head>
+<body>
+  <header>
+    <a class="brand" href="/"><span class="mark" aria-hidden="true">∿</span> PulseMix</a>
+    <details>
+      <summary>Settings</summary>
+      <label>Music platform
+        <select id="platform"><option value="youtube-music">YouTube Music</option></select>
+      </label>
+    </details>
+  </header>
+  <main>
+    <section class="intro">
+      <h1>What’s next?</h1>
+      <p>Tell PulseMix what you’re up to, or pick an activity and a vibe.</p>
+    </section>
+    <form id="mix">
+      <label for="activity">Activity</label>
+      <select id="activity">
+        <option value="">Automatic</option><option value="gym">Gym</option>
+        <option value="run">Run</option><option value="drive">Drive</option>
+        <option value="study">Study</option><option value="wind-down">Wind down</option>
+        <option value="party">Party</option><option value="morning">Morning</option>
+      </select>
+      <fieldset class="chips">
+        <legend>Vibe</legend>
+        <label><input type="radio" name="vibe" value="" checked><span>Auto</span></label>
+        <label><input type="radio" name="vibe" value="chill"><span>Chill</span></label>
+        <label><input type="radio" name="vibe" value="hype"><span>Hype</span></label>
+        <label><input type="radio" name="vibe" value="focus"><span>Focus</span></label>
+        <label><input type="radio" name="vibe" value="sad"><span>Sad</span></label>
+        <label><input type="radio" name="vibe" value="happy"><span>Happy</span></label>
+      </fieldset>
+      <fieldset class="chips style">
+        <legend>Mix style</legend>
+        <label><input type="radio" name="style" value="my-style" checked><span>My style</span></label>
+        <label><input type="radio" name="style" value="discover"><span>Discover</span></label>
+      </fieldset>
+      <label for="message">Message</label>
+      <div class="composer">
+        <input id="message" type="text" maxlength="300" placeholder="Drive to Denver, upbeat">
+        <button id="voice" type="button" hidden>Mic</button>
+        <button id="send" type="submit">Build mix</button>
+      </div>
+      <p id="status" role="status"></p>
+    </form>
+    <section id="chat" aria-label="Chat history" aria-live="polite"></section>
+  </main>
+  <template id="turn">
+    <article class="turn">
+      <p class="request"></p>
+      <h2 class="reply"></h2>
+      <p class="body-note"></p>
+      <a class="open" target="_blank" rel="noopener" hidden>Open playlist</a>
+      <details class="tracks" hidden><summary>Tracks</summary><ol></ol></details>
+    </article>
+  </template>
+</body>
+</html>
