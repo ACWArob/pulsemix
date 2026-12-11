@@ -75,12 +75,17 @@ form.addEventListener('submit', async event => {
     tracks.hidden = !result.tracks.length;
     for (const track of result.tracks) {
       const item = document.createElement('li');
-      const link = document.createElement('a');
-      link.href = track.url;
-      link.target = '_blank';
-      link.rel = 'noopener';
-      link.textContent = `${track.artist} — ${track.title}`;
-      item.append(link);
+      const title = `${track.artist} — ${track.title}`;
+      if (track.url) {
+        const link = document.createElement('a');
+        link.href = track.url;
+        link.target = '_blank';
+        link.rel = 'noopener';
+        link.textContent = title;
+        item.append(link);
+      } else {
+        item.textContent = title;
+      }
       tracks.querySelector('ol').append(item);
     }
     document.querySelector('#chat').prepend(turn);

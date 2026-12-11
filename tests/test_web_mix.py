@@ -37,6 +37,22 @@ class WebMixTests(unittest.TestCase):
         self.assertEqual(YouTubeMusic.track_url("aaaaaaaaaaa"),
                          "https://music.youtube.com/watch?v=aaaaaaaaaaa")
 
+    def test_demo_tracks_have_no_playback_links(self):
+        import tempfile
+        from pathlib import Path
+
+        from web_mix import build_chat
+
+        def unexpected_request(*args):
+            self.fail("A demo mix should not contact a provider")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            result = build_chat({"activity": "study"}, db_path=Path(tmp) / "playlist.sqlite",
+                                env={}, transport=unexpected_request)
+        self.assertTrue(result["tracks"])
+        self.assertIsNone(result["playlistUrl"])
+        self.assertTrue(all(track["url"] is None for track in result["tracks"]))
+
     def test_chat_publishes_library_and_discovery_to_separate_playlists(self):
         import json
         import tempfile

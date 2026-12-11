@@ -156,7 +156,7 @@ def build_chat(payload, *, db_path, env, transport=connectors.urllib_transport):
     reply = f"I picked a {'discover' if style == 'discover' else 'my style'} mix for {activity.replace('-', ' ')}"
     reply += f" with a {vibe} vibe." if vibe else "."
     if demo:
-        reply = "Here’s a demo mix. Import your YouTube Music library on the host to make it yours."
+        reply = "This host is using the demo library. Connect YouTube Music and import your playlists on the host to play a mix."
     elif status == "not connected":
         reply += " Connect YouTube Music on the host to publish it."
     elif status == "failed":
@@ -168,7 +168,7 @@ def build_chat(payload, *, db_path, env, transport=connectors.urllib_transport):
         "adjustment": report["adjustment"],
         "playlistUrl": playlist_url,
         "tracks": [
-            {**track, "url": platform.track_url(track["url"].rsplit("=", 1)[-1])}
+            {**track, "url": None if demo else platform.track_url(track["url"].rsplit("=", 1)[-1])}
             for track in report["tracks"]
         ],
     }
